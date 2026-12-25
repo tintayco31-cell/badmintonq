@@ -1,8 +1,9 @@
 // End-to-end tests for the Smash Queue badminton app.
 //
-// Focus: the two features built recently —
+// Focus: the key organizer features —
 //   1. "Start Next" group chooser (organizer picks which queued group goes on a court)
 //   2. Configurable skill levels (add / edit / remove in Settings)
+//   3. Check-in/out tracking and live session cost settings
 // plus the core create-session / add-players flow that everything depends on.
 //
 // Tests run serially against ONE real session and clean it up at the end
@@ -39,7 +40,7 @@ async function addPlayer(page, name) {
 }
 
 // Build a 4-player group in the queue via the picker → auto-pair → Queue Game.
-async function queueGroup(page, names) {
+async function queueGroup(page, names, expectedQueueCount = 1) {
   await page.getByRole('button', { name: 'Add', exact: true }).click();   // queue rail "+ Add"
   await expect(page.getByRole('heading', { name: 'Build Next Game' })).toBeVisible();
   for (const n of names) {
@@ -48,7 +49,7 @@ async function queueGroup(page, names) {
   await page.getByRole('button', { name: 'Next: Teams' }).click();
   await page.getByRole('button', { name: /Auto-Pair/ }).click();
   await page.getByRole('button', { name: 'Queue Game' }).click();
-  await expect(page.getByRole('heading', { name: /Queue · 1/ })).toBeVisible();
+  await expect(page.getByRole('heading', { name: new RegExp(`Queue · ${expectedQueueCount}`) })).toBeVisible();
 }
 
 async function endSession(page) {
@@ -81,6 +82,7 @@ test.describe.serial('Smash Queue', () => {
     for (const name of PLAYERS) await addPlayer(page, name);
     // Header subtitle reflects the count.
     await expect(page.getByText(`${PLAYERS.length} players`, { exact: false })).toBeVisible();
+    await expect(page.getByText('To pay: None yet').first()).toBeVisible();
   });
 
   test('configurable skill levels: add, edit, then it appears in the picker', async () => {
@@ -139,5 +141,85 @@ test.describe.serial('Smash Queue', () => {
     // Group left the queue and a court is now in play.
     await expect(page.getByRole('heading', { name: /Queue · 0/ })).toBeVisible();
     await expect(page.getByText('In play').first()).toBeVisible();
+  });
+
+  test('auto-assign mode starts ready queued games on open courts', async () => {
+    await page.getByRole('button', { name: 'End Game' }).click();
+    await queueGroup(page, PLAYERS.slice(0, 4));
+
+    await page.getByRole('button', { name: 'Enable auto-assign' }).click();
+    await expect(page.getByRole('button', { name: 'Disable auto-assign' })).toBeEnabled();
+    await expect(page.getByRole('heading', { name: /Queue · 0/ })).toBeVisible();
+    await expect(page.getByText('In play').first()).toBeVisible();
+
+    await page.getByRole('button', { name: 'End Game' }).click();
+    await queueGroup(page, PLAYERS.slice(0, 4), 0);
+    await expect(page.getByText('In play').first()).toBeVisible();
+
+    await queueGroup(page, PLAYERS.slice(2, 6));
+    await expect(page.getByRole('heading', { name: /Queue · 1/ })).toBeVisible();
+    await page.getByRole('button', { name: 'Disable auto-assign' }).click();
+    await expect(page.getByRole('button', { name: 'Enable auto-assign' })).toBeEnabled();
+    await page.getByRole('button', { name: 'End Game' }).click();
+    await expect(page.getByRole('heading', { name: /Queue · 1/ })).toBeVisible();
+    await page.locator('.rail-queue').getByRole('button', { name: 'Remove', exact: true }).click();
+    await queueGroup(page, PLAYERS.slice(0, 4));
+
+    await page.getByRole('button', { name: 'Start Next' }).first().click();
+    const chooser = page.locator('.modal-content').filter({ hasText: 'Start a group on Court' });
+    await chooser.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect(page.getByRole('heading', { name: /Queue · 0/ })).toBeVisible();
+  });
+
+  test('tracks check-in/out and saves the live cost summary in Settings', async () => {
+    await expect(page.getByText(/Check-in:/).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: `Check out ${PLAYERS[0]}` })).toBeDisabled();
+
+    await queueGroup(page, PLAYERS.slice(2, 6));
+    await expect(page.getByRole('button', { name: 'Disable auto-assign' })).toBeEnabled();
+    await expect(page.getByRole('heading', { name: /Queue · 1/ })).toBeVisible();
+    await page.getByRole('button', { name: `Check out ${PLAYERS[4]}` }).click();
+    await expect(page.getByText('Checked out', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText(/Check-out:/).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: `Check out ${PLAYERS[4]}` })).toBeDisabled();
+    await expect(page.getByRole('heading', { name: /Queue · 1/ })).toBeVisible();
+    const rosterText = await page.locator('.rail-players').innerText();
+    expect(rosterText.indexOf(PLAYERS[4])).toBeLessThan(rosterText.indexOf(PLAYERS[5]));
+
+    await page.getByRole('button', { name: 'Settings' }).click();
+    const modal = page.locator('.modal-content');
+    await expect(modal.getByRole('heading', { name: 'Session Costs' })).toBeVisible();
+    await modal.getByPlaceholder('500').fill('60');
+    await expect(modal.getByText('₱60.00', { exact: true }).first()).toBeVisible();
+    await modal.getByRole('button', { name: 'Save Cost Settings' }).click();
+    await expect(modal.getByRole('button', { name: /Saved/ })).toBeVisible();
+    await expect(page.getByText('To pay: ₱10.00').first()).toBeVisible();
+    await modal.getByRole('button', { name: 'Close' }).click();
+
+    await page.getByRole('button', { name: 'Settings' }).click();
+    const reopenedSettings = page.locator('.modal-content');
+    await expect(reopenedSettings.getByPlaceholder('500')).toHaveValue('60');
+    await reopenedSettings.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Disable auto-assign' }).click();
+    await expect(page.getByRole('button', { name: 'Enable auto-assign' })).toBeEnabled();
+  });
+
+  test('shows completed matches in the session and player views', async () => {
+    await page.getByRole('button', { name: 'End Game' }).click();
+    const organizerMain = page.locator('.organizer-grid main');
+    await expect(organizerMain.getByRole('heading', { name: 'Match History' })).toBeVisible();
+    await expect(organizerMain.getByText('Court 1')).toBeVisible();
+    await expect(organizerMain.getByText(/QA Anna/)).toBeVisible();
+
+    const sessionId = new URL(page.url()).hash.replace('#org/', '');
+    await page.goto(`/index.html#play/${sessionId}`);
+    await page.getByRole('button', { name: 'QA Anna', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Match History' })).toBeVisible();
+    await expect(page.getByText(/QA Anna \(you\)/)).toBeVisible();
+    await expect(page.getByText('3 matches', { exact: true })).toBeVisible();
+    await expect(page.getByText('Estimated payment: ₱10.00')).toBeVisible();
+
+    await page.goto(`/index.html#org/${sessionId}`);
+    await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible();
   });
 });

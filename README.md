@@ -1,11 +1,16 @@
 # Smash Queue — Deployment Package
 
-Static HTML front-end + Supabase (Postgres + realtime) back-end.
-Total setup time: ~10 minutes. Free tier covers a badminton club indefinitely.
+Static HTML front-end + Supabase (Postgres + realtime) back-end, deployed from Git
+with Netlify. Production deploys apply pending Supabase migrations before publishing.
 
 ```
 SMASH-QUEUE-DEPLOY/
 ├── index.html             ← Front-end (drop on any static host)
+├── netlify.toml           ← Netlify build and deploy configuration
+├── scripts/               ← Static build and production migration scripts
+├── supabase/
+│   ├── config.toml
+│   └── migrations/        ← Versioned database changes
 ├── db/
 │   ├── schema.sql         ← Run once to provision the database
 │   └── maintenance.sql    ← Optional cleanup queries
@@ -17,10 +22,10 @@ realtime channels — the front-end talks to it directly with the public anon ke
 
 ---
 
-## 1. Database (`db/schema.sql`)
+## 1. Database and migrations
 
 1. Create a free project at [supabase.com](https://supabase.com). Pick the region nearest your players, save the DB password somewhere safe (you won't need it for the app), wait ~2 min for provisioning.
-2. Open **SQL Editor → New query**, paste the contents of [`db/schema.sql`](db/schema.sql), and click **Run**.
+2. For a new project, open **SQL Editor → New query**, paste [`db/schema.sql`](db/schema.sql), and click **Run**. Existing projects can keep their current table and data.
 3. That's it — one `sessions` table, four open-access RLS policies, and the realtime publication.
 
 > **Why JSONB?** The whole session (players, courts, queue, partner & opponent
@@ -28,7 +33,18 @@ realtime channels — the front-end talks to it directly with the public anon ke
 > summary metadata) lives in one `data` column. Front-end feature additions never
 > require a DB migration.
 
-The script is idempotent — safe to re-run if you change Supabase projects.
+> **Access warning:** the current RLS policies are open to all clients: anyone who
+> can reach the app can read, edit, or delete any session row. The anon key is
+> intentionally public, so these policies do not protect session data from other
+> users. Use this only for a trusted club until authentication and owner-scoped
+> policies are implemented.
+
+The setup SQL is idempotent. The current app keeps session state in one JSONB column,
+so the recent queue, attendance, cost, history, and matchmaking features do not need
+new database columns. Future database changes must be added as timestamped SQL files
+under `supabase/migrations/`; production deploys apply pending migrations with the
+Supabase CLI. The initial migration is safe for an existing table and preserves rows;
+it adds the default policies only when the `sessions` table has no policies already.
 
 ## 2. Front-end (`index.html`)
 
@@ -41,8 +57,8 @@ const SUPABASE_ANON_KEY = 'YOUR_SUPABASE_ANON_KEY';
 
 Paste the **Project URL** and **anon public** key from Supabase **Project Settings → API**.
 
-> The anon key is meant to be public — RLS policies are what protect data.
-> Never paste the `service_role` key; it bypasses RLS and must not ship to a browser.
+> The anon key is public and is embedded in the front end. Never paste the
+> `service_role` key; it bypasses RLS and must not ship to a browser.
 
 ### Test locally
 
@@ -50,9 +66,18 @@ Open `index.html` in your browser. Create a session, add players, then open the 
 with `#play/<sessionId>` in another tab/device — it should sync in real time. If you see
 the "Supabase setup needed" screen, the credentials are still placeholders.
 
-### Deploy (pick one)
+### Netlify Git deployment (automatic)
 
-**Netlify drop (no Git):** drag `index.html` onto [app.netlify.com/drop](https://app.netlify.com/drop). Done — you get a `https://<name>.netlify.app` URL with free TLS and CDN.
+1. Push this folder to a Git repository and connect it to Netlify with the repository root as the base directory. [`netlify.toml`](netlify.toml) builds only `index.html` and [`_redirects`](_redirects) into `dist/`.
+2. In Netlify **Site configuration → Environment variables**, add these variables to the **Production** deploy context only:
+   - `SUPABASE_ACCESS_TOKEN` — a Supabase personal access token.
+   - `SUPABASE_DB_PASSWORD` — the database password for the project.
+   - `SUPABASE_PROJECT_REF` — the project reference (the subdomain in the Supabase URL).
+3. Deploy the production branch. The production build validates the variables, runs `supabase db push` for pending migrations, then publishes the site. Branch and deploy previews publish the site without connecting to or modifying Supabase.
+
+Keep the access token and database password out of Git and do not expose them to deploy previews; treat both as highly privileged secrets. The first production deploy previews pending migration changes in the build log, then applies them before publishing the site. Migrations should be backward-compatible with the currently deployed front end. The browser still uses the public anon key in `index.html`; never use a service-role key there.
+
+**Netlify Drop:** dragging files manually is not the automated deployment path; it does not run database migrations. Use the Git-connected workflow above when Supabase migrations need to run automatically.
 
 **Cloudflare Pages (Git-based):** push this folder to a GitHub repo, then Cloudflare → Workers & Pages → Connect to Git → leave build command blank, output directory `/`.
 
@@ -80,20 +105,25 @@ query to delete ended sessions sooner (e.g. 7 days after they ended).
 
 ### Court & queue management
 - **Live courts** with timers, top-down SVG view with team A/B layout.
-- **Build a game** from the picker — pick 4 players → assign teams (drag/tap to swap), or use the **Smart Recommendation (beta)** which picks based on longest wait, level similarity, and partnership novelty (anchor = longest-waiting player; bounded combinatorial search over the next 14 candidates).
+- **Build a game** from the picker — pick 4 players → assign teams (drag/tap to swap), or use **Smart Recommendation**: a deterministic fairness-first ranking with configurable wait/game/skill/team-balance weights, compatible-level preference, and bounded candidate search.
 - **Pick Players → auto-route to queue.** If you pick a player who's still on another court, the picker switches its confirm button from "Start Game" to "Add to Queue" and queues the lineup (with teams pre-assigned) so it starts automatically when those players free up.
 - **Swap players mid-game** — every active court has a Swap button that opens the picker pre-populated with the current 4. New players are pulled out of queues they were in; removed players start their wait clock without crediting a game played.
 - **Editable queue** — pencil icon on each queue game; drag/tap to swap partners across teams; smart skip-ahead when an earlier queue game's players are still on court.
+- **Automatic assignment toggle** — enable it to start complete queued games on open courts as soon as their players are all free; conflicting games stay queued until a court opens. Disable it to return to manual starts.
 
 ### Players & history
 - **Add / edit / remove players** with 9 skill levels (Newbie → Adv High).
+- **Check-in / check-out tracking** — player cards record the check-in date and time when added, and organizers can check players out once they are off court. Checked-out players are grayed out, their check-out button is disabled, and they remain in the regular roster order; they are removed from the queue and cannot be assigned to later games.
+- **Player payment estimate** — player cards and the player's live status card show the amount due from saved cost settings; they show “None yet” until settings are saved.
 - **Inline edit** — pencil icon lets you change both name *and* skill level on an existing player (level updates propagate via realtime to player views).
 - **Partner & opponent history** — every completed game increments per-player counters. Tap a player row to open a modal listing everyone they've partnered with and played against, sorted by frequency.
+- **Match history** — completed games appear in the organizer and player views with the court, teams, and completion date/time. A player's view shows only their own matches; scores are not tracked.
 - **Wait-time semantics** — wait counts from the moment a game ends, **freezes** the moment they're added to a queue, **resets to 0** when their next game ends, and reads 0 while playing. Prominent colored chip (green/amber/red thresholds, configurable in Settings) on each idle/queued player row.
 
 ### Session lifecycle
 - **Session rename** (Settings) — propagates to all connected players; local recent-sessions list also updates.
-- **End Session with cost summary** — Settings asks for **court fee** (split evenly or a flat per-player charge), **cost per shuttlecock**, and **cost per game** (charged per player by the games they played — the "Q-ing summary"). It computes each player's payment live, saves the summary into the local snapshot, and keeps the Supabase record (marked `ended`) so players can scan the QR afterwards to see their share.
+- **Live session cost summary in Settings** — configure **court fee** (split evenly or a flat per-player charge), **cost per shuttlecock**, and **cost per game** (charged per player by the games they played — the "Q-ing summary") before ending. The per-player breakdown updates live and settings are saved with the session; checkout does not change the existing cost-splitting rules.
+- **End Session confirmation** — confirms the reviewed summary, saves it into the local snapshot, and keeps the Supabase record (marked `ended`) so players can scan the QR afterwards to see their share.
 - **Player-visible cost summary** — after a session ends, anyone scanning the QR sees a "You owe" card with their own breakdown plus the full per-player roster and total.
 - **Duplicate Session** — Copy icon on each recent session creates a fresh session with the same roster (cleared stats). Works for both live and ended sessions (falls back to local snapshot).
 - **Open ended-session summary** — clicking an ended row on the home screen opens a modal with the saved stats + a **Copy summary** button that produces shareable plain text (player count, games, shuttlecocks, court fee, total, per-player) for pasting into Messenger/WhatsApp.
@@ -116,8 +146,9 @@ query to delete ended sessions sooner (e.g. 7 days after they ended).
 - **Antialiasing normalised** (`-webkit-font-smoothing: antialiased` + `text-rendering: optimizeLegibility`) so weights render consistently on macOS/iOS and Windows/Android.
 - **Landing-page credit** — "Created by Tin Tayco 🏸" sits in the hero footer next to the stats. Change it in the `home-hero` block of `index.html` if you fork this for another club.
 
-None of these changes required a DB schema update — `db/schema.sql` from any
-previous version of this package still works as-is.
+All current session data remains in JSONB; the initial migration records the existing
+table setup for automated deployment. New schema changes should be separate migrations
+so Netlify applies only changes that have not already run.
 
 ## Cost & limits
 
@@ -134,4 +165,4 @@ Netlify / Cloudflare Pages free tier: unlimited static bandwidth for personal us
 - **Organizer auth.** If you ever want only "you" to manage sessions, enable Supabase Auth, add a `created_by uuid` column, and tighten the update/delete RLS to `using (created_by = auth.uid())`. Keep `select` open so players can still read.
 - **Concurrent organizer edits.** Last-write-wins right now. Fine for one organizer per session; if two phones edit simultaneously a click can be lost. Move the mutation into a Postgres function for read-modify-write atomicity if needed.
 - **Player auth / ownership.** Currently anyone with the link can claim any name. For tournaments you'd want a magic-link sign-in per player.
-- **Smart Recommendation tuning.** The `W_LEVEL` and `W_PARTNER` weights at the top of the recommendation function are tunable. Surface them in Settings (slider) if your club has strong opinions on level-mixing vs partnership-rotation tradeoffs.
+- **Database access.** The current open RLS policies allow anyone with the app's public anon key to read and modify session rows. Before making the app broadly public, add organizer/player authentication and migrate to owner-scoped policies.

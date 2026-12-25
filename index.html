@@ -44,10 +44,10 @@
   <div id="root"></div>
 
   <script type="text/babel" data-type="module" data-presets="react">
-    import React, { useState, useEffect, useMemo } from 'react';
+    import React, { useState, useEffect, useMemo, useRef } from 'react';
     import ReactDOM from 'react-dom/client';
     import { createPortal } from 'react-dom';
-    import { Users, Plus, Trash2, Play, Check, QrCode, Clock, Trophy, Sparkles, X, Copy, ArrowLeft, Wifi, WifiOff, Settings, ChevronDown, ChevronUp, Pencil } from 'lucide-react';
+    import { Users, Plus, Trash2, Play, Check, QrCode, Clock, Trophy, Sparkles, X, Copy, ArrowLeft, Wifi, WifiOff, Settings, ChevronDown, ChevronUp, Pencil, GripVertical, LogOut } from 'lucide-react';
     import { createClient } from '@supabase/supabase-js';
 
     // ===================== SUPABASE CONFIG =====================
@@ -86,6 +86,13 @@
     const getLevel = (id) => LEVELS.find(l => l.id === id) || LEVELS[0];
 
     const DEFAULT_THRESHOLDS = { amber: 5, red: 15 };
+    const DEFAULT_COST_SETTINGS = {
+      currency: '₱',
+      courtFee: '',
+      courtFeeMode: 'divide',
+      shuttleCost: '',
+      costPerGame: '',
+    };
 
     const getWaitStatus = (lastGameEndedAt, thresholds = DEFAULT_THRESHOLDS) => {
       if (!lastGameEndedAt) {
@@ -119,7 +126,7 @@
     // then got back in line"). Resets to 0m on game-end.
     const WaitChip = ({ player, thresholds, now }) => {
       if (!player) return null;
-      if (player.status === 'playing') return null;
+      if (player.status === 'playing' || player.status === 'checked_out') return null;
       if (!player.lastGameEndedAt) {
         return (
           <span className="mono" style={{
@@ -255,7 +262,14 @@
               numCourts: session.numCourts,
               createdAt: session.createdAt || meta.createdAt || Date.now(),
               endedAt,
-              roster: (session.players || []).map(p => ({ name: p.name, level: p.level })),
+              roster: (session.players || []).map(p => ({
+                name: p.name,
+                level: p.level,
+                checkInAt: p.checkInAt || p.joinedAt || null,
+                checkedOutAt: p.checkedOutAt || null,
+              })),
+              costSettings: session.costSettings || DEFAULT_COST_SETTINGS,
+              costSettingsSaved: hasSavedCostSettings(session),
               summary: summary || null,
             }));
             // Persist the ended state to Supabase (don't delete) so the player
@@ -318,11 +332,89 @@
     };
 
     const formatWait = (player, now) => {
-      if (!player?.lastGameEndedAt) return 'Not played yet';
       if (player.status === 'playing') return 'Playing now';
+      if (player.status === 'checked_out') return 'Checked out';
+      if (!player?.lastGameEndedAt) return 'Not played yet';
       const min = waitMinutes(player, now);
       const label = player.status === 'queued' ? 'waited' : 'waiting';
       return min < 1 ? (player.status === 'queued' ? 'Queued instantly' : 'Just finished') : `${min}m ${label}`;
+    };
+
+    const formatDateTime = (timestamp) => timestamp
+      ? new Date(timestamp).toLocaleString(undefined, {
+          year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+        })
+      : '—';
+
+    const hasSavedCostSettings = (session) => {
+      const settings = session.costSettings || {};
+      return !!session.costSettingsSaved ||
+        ['courtFee', 'shuttleCost', 'costPerGame'].some(key =>
+          settings[key] != null && String(settings[key]).trim() !== ''
+        ) ||
+        (session.ended && Number(session.summary?.total) > 0);
+    };
+
+    const getPlayerPayment = (session, player) => {
+      if (!hasSavedCostSettings(session)) return null;
+      const savedPayment = session.summary?.breakdown?.find(item => item.id === player.id);
+      if (savedPayment && Number.isFinite(Number(savedPayment.total))) {
+        return {
+          currency: session.summary.currency || session.costSettings?.currency || DEFAULT_COST_SETTINGS.currency,
+          total: Number(savedPayment.total),
+        };
+      }
+
+      const settings = { ...DEFAULT_COST_SETTINGS, ...(session.costSettings || {}) };
+      const nonNegativeNumber = value => {
+        const parsed = parseFloat(value);
+        return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+      };
+      const playerCount = session.players.length;
+      const courtFee = nonNegativeNumber(settings.courtFee);
+      const shuttleCost = nonNegativeNumber(settings.shuttleCost);
+      const costPerGame = nonNegativeNumber(settings.costPerGame);
+      const courtShare = settings.courtFeeMode === 'flat'
+        ? courtFee
+        : playerCount > 0 ? courtFee / playerCount : 0;
+      const shuttleShare = playerCount > 0
+        ? shuttleCost * (session.shuttlecocksUsed || 0) / playerCount
+        : 0;
+      return {
+        currency: settings.currency || DEFAULT_COST_SETTINGS.currency,
+        total: courtShare + shuttleShare + costPerGame * (player.gamesPlayed || 0),
+      };
+    };
+
+    const isGameAssignable = (game, courts, players) =>
+      game.players.length === 4 &&
+      game.players.every(pid =>
+        !courts.some(c => c.players.includes(pid)) &&
+        !players.some(p => p.id === pid && (p.checkedOutAt || p.status === 'checked_out'))
+      );
+
+    const autoAssignQueuedGames = (session) => {
+      if (!session.autoAssignEnabled) return session;
+      const courts = [...session.courts];
+      const queue = [...session.queue];
+      const playersToStart = new Set();
+      const startedAt = Date.now();
+
+      courts.forEach((court, courtIdx) => {
+        if (court.players.length > 0) return;
+        const gameIdx = queue.findIndex(game => isGameAssignable(game, courts, session.players));
+        if (gameIdx < 0) return;
+
+        const [game] = queue.splice(gameIdx, 1);
+        courts[courtIdx] = { players: game.players, startedAt, teams: game.teams || null };
+        game.players.forEach(pid => playersToStart.add(pid));
+      });
+
+      if (playersToStart.size === 0) return session;
+      const players = session.players.map(p =>
+        playersToStart.has(p.id) ? { ...p, status: 'playing', queuedAt: null } : p
+      );
+      return { ...session, courts, queue, players };
     };
 
     function App() {
@@ -384,17 +476,23 @@
       }, [sessionId]);
 
       const updateSession = async (updater) => {
+        if (!sessionId) return false;
         const current = await storage.getSession(sessionId);
-        if (!current) return;
-        const updated = typeof updater === 'function' ? updater(current) : updater;
+        if (!current) return false;
+        const next = typeof updater === 'function' ? updater(current) : updater;
+        const updated = autoAssignQueuedGames(next);
         updated.updatedAt = Date.now();
         setSession(updated);
-        await storage.saveSession(sessionId, updated);
+        return storage.saveSession(sessionId, updated);
       };
 
       const endSession = async (summary) => {
-        if (!sessionId) return;
-        await storage.endSession(sessionId, summary);
+        if (!sessionId) return false;
+        const saved = await storage.endSession(sessionId, summary);
+        if (!saved) {
+          window.alert('Could not save the session summary. Please try again.');
+          return false;
+        }
         try { localStorage.removeItem(`player:${sessionId}`); } catch {}
         window.location.hash = '';
         setSession(null);
@@ -402,6 +500,7 @@
         setSessionLoaded(false);
         setPlayerName(null);
         setView('home');
+        return true;
       };
 
       // Keep the global level set in sync with whatever session is loaded so
@@ -901,20 +1000,28 @@
           id,
           name: copyName,
           numCourts: numCourtsCopy,
-          players: roster.map(p => ({
-            id: genId(),
-            name: p.name,
-            level: p.level,
-            gamesPlayed: 0,
-            lastGameEndedAt: null,
-            joinedAt: Date.now(),
-            status: 'idle',
-            partnered: {},
-            opponents: {},
-          })),
+          players: roster.map(p => {
+            const checkInAt = Date.now();
+            return {
+              id: genId(),
+              name: p.name,
+              level: p.level,
+              gamesPlayed: 0,
+              lastGameEndedAt: null,
+              joinedAt: checkInAt,
+              checkInAt,
+              checkedOutAt: null,
+              status: 'idle',
+              partnered: {},
+              opponents: {},
+            };
+          }),
           courts: Array(numCourtsCopy).fill(null).map(() => ({ players: [], startedAt: null, teams: null })),
           queue: [],
           levels: levelsCopy || DEFAULT_LEVELS,
+          costSettings: { ...(live?.costSettings || s.costSettings || DEFAULT_COST_SETTINGS) },
+          costSettingsSaved: hasSavedCostSettings(live || s),
+          autoAssignEnabled: false,
           waitThresholds: { amber: 5, red: 15 },
           shuttlecocksUsed: 0,
           createdAt: Date.now(),
@@ -937,6 +1044,8 @@
           courts: Array(parseInt(numCourts)).fill(null).map(() => ({ players: [], startedAt: null })),
           queue: [],
           levels: DEFAULT_LEVELS,
+          costSettings: { ...DEFAULT_COST_SETTINGS },
+          autoAssignEnabled: false,
           waitThresholds: { amber: 5, red: 15 },
           shuttlecocksUsed: 0,
           createdAt: Date.now(),
@@ -1188,6 +1297,7 @@
       const [historyForId, setHistoryForId] = useState(null);
 
       const addPlayer = (name, levelId) => {
+        const checkInAt = Date.now();
         updateSession(s => ({
           ...s,
           players: [...s.players, {
@@ -1197,12 +1307,34 @@
             gamesPlayed: 0,
             lastGameEndedAt: null,
             queuedAt: null,
-            joinedAt: Date.now(),
+            joinedAt: checkInAt,
+            checkInAt,
+            checkedOutAt: null,
             status: 'idle',
             partnered: {},
             opponents: {},
           }],
         }));
+      };
+
+      const checkOutPlayer = (id) => {
+        const checkedOutAt = Date.now();
+        updateSession(s => {
+          const player = s.players.find(p => p.id === id);
+          if (!player || player.checkedOutAt || s.courts.some(c => c.players.includes(id))) return s;
+          const queue = s.queue
+            .map(g => g.players.includes(id)
+              ? { ...g, players: g.players.filter(pid => pid !== id), teams: null }
+              : g)
+            .filter(g => g.players.length > 0);
+          return {
+            ...s,
+            queue,
+            players: s.players.map(p => p.id === id
+              ? { ...p, checkedOutAt, queuedAt: null, status: 'checked_out' }
+              : p),
+          };
+        });
       };
 
       const removePlayer = (id) => {
@@ -1238,11 +1370,12 @@
 
           <div className="organizer-grid">
             <aside className="rail-players" style={railStyle}>
-              <PlayersTab session={session} updateSession={updateSession} addPlayer={addPlayer} removePlayer={removePlayer} updatePlayer={updatePlayer} onShowHistory={setHistoryForId} />
+              <PlayersTab session={session} updateSession={updateSession} addPlayer={addPlayer} checkOutPlayer={checkOutPlayer} removePlayer={removePlayer} updatePlayer={updatePlayer} onShowHistory={setHistoryForId} />
             </aside>
 
             <main>
               <CourtsArea session={session} updateSession={updateSession} />
+              <MatchHistory matches={session.matchHistory || []} players={session.players} />
             </main>
 
             <aside className="rail-queue" style={railStyle}>
@@ -1287,6 +1420,7 @@
       const endGame = (courtIdx) => {
         updateSession(s => {
           const court = s.courts[courtIdx];
+          if (!court || court.players.length === 0) return s;
           // Use real teams data when available; fall back to positions 0,1 vs 2,3.
           const A = court.teams?.A?.length === 2 ? court.teams.A : [court.players[0], court.players[1]];
           const B = court.teams?.B?.length === 2 ? court.teams.B : [court.players[2], court.players[3]];
@@ -1296,6 +1430,19 @@
           if (B.length === 2) { partnerOf[B[0]] = B[1]; partnerOf[B[1]] = B[0]; }
           A.forEach(pid => { if (pid) opponentsOf[pid] = B.filter(Boolean); });
           B.forEach(pid => { if (pid) opponentsOf[pid] = A.filter(Boolean); });
+          const endedAt = Date.now();
+          const matchPlayers = court.players.map(pid => {
+            const player = s.players.find(p => p.id === pid);
+            return { id: pid, name: player?.name || 'Unknown', level: player?.level || null };
+          });
+          const match = {
+            id: genId(),
+            court: courtIdx + 1,
+            startedAt: court.startedAt || null,
+            endedAt,
+            players: matchPlayers,
+            teams: { A: A.filter(Boolean), B: B.filter(Boolean) },
+          };
           const newPlayers = s.players.map(p => {
             if (!court.players.includes(p.id)) return p;
             const stillQueued = s.queue.some(g => g.players.includes(p.id));
@@ -1304,7 +1451,6 @@
             const partner = partnerOf[p.id];
             if (partner) partnered[partner] = (partnered[partner] || 0) + 1;
             (opponentsOf[p.id] || []).forEach(oid => { opponents[oid] = (opponents[oid] || 0) + 1; });
-            const endedAt = Date.now();
             return {
               ...p,
               gamesPlayed: p.gamesPlayed + 1,
@@ -1320,21 +1466,24 @@
           });
           const newCourts = [...s.courts];
           newCourts[courtIdx] = { players: [], startedAt: null, teams: null };
-          return { ...s, players: newPlayers, courts: newCourts };
+          return {
+            ...s,
+            players: newPlayers,
+            courts: newCourts,
+            matchHistory: [...(s.matchHistory || []), match],
+          };
         });
       };
 
       // A queue game is "ready" if it has 4 players and none of them are on any court.
-      const isGameReady = (g, courts) =>
-        g.players.length === 4 &&
-        g.players.every(pid => !courts.some(c => c.players.includes(pid)));
+      const isGameReady = isGameAssignable;
 
       const startNextOnCourt = (courtIdx) => {
         updateSession(s => {
           if (s.queue.length === 0) return s;
           // Find first ready game in the queue — skip earlier ones whose players
           // are still on a court.
-          const readyIdx = s.queue.findIndex(g => isGameReady(g, s.courts));
+          const readyIdx = s.queue.findIndex(g => isGameReady(g, s.courts, s.players));
           if (readyIdx < 0) return s;
           const nextGame = s.queue[readyIdx];
           const newCourts = [...s.courts];
@@ -1354,7 +1503,7 @@
           const gameIdx = s.queue.findIndex(g => g.id === gameId);
           if (gameIdx < 0) return s;
           const game = s.queue[gameIdx];
-          if (!isGameReady(game, s.courts)) return s;
+          if (!isGameReady(game, s.courts, s.players)) return s;
           const newCourts = [...s.courts];
           newCourts[courtIdx] = { players: game.players, startedAt: Date.now(), teams: game.teams || null };
           const newPlayers = s.players.map(p =>
@@ -1369,7 +1518,7 @@
       // Compute Start Next button state: which game (if any) will start when clicked.
       const nextGameReady = useMemo(() => {
         if (session.queue.length === 0) return { ready: false, reason: null, gameIdx: -1 };
-        const readyIdx = session.queue.findIndex(g => isGameReady(g, session.courts));
+        const readyIdx = session.queue.findIndex(g => isGameReady(g, session.courts, session.players));
         if (readyIdx >= 0) {
           return { ready: true, reason: null, gameIdx: readyIdx };
         }
@@ -1398,6 +1547,7 @@
         // - startedAt is preserved — the game continues, just with new bodies.
         if (pickerTarget.mode === 'editCourt') {
           updateSession(s => {
+            if (playerIds.some(pid => s.players.some(p => p.id === pid && p.checkedOutAt))) return s;
             const court = s.courts[courtIdx];
             const oldIds = court.players;
             const removed = oldIds.filter(pid => !playerIds.includes(pid));
@@ -1438,6 +1588,7 @@
         // start the game now — route the whole lineup (with teams pre-assigned) to
         // the queue instead. It'll start automatically when those players are free.
         updateSession(s => {
+          if (playerIds.some(pid => s.players.some(p => p.id === pid && p.checkedOutAt))) return s;
           const hasConflict = playerIds.some(pid =>
             s.courts.some((c, idx) => idx !== courtIdx && c.players.includes(pid))
           );
@@ -1545,6 +1696,10 @@
           const missing = 4 - g.players.length;
           return `Needs ${missing} more player${missing === 1 ? '' : 's'}`;
         }
+        const checkedOut = g.players.filter(pid => playersById[pid]?.checkedOutAt);
+        if (checkedOut.length > 0) {
+          return `Checked out: ${checkedOut.map(pid => playersById[pid]?.name || '?').join(', ')}`;
+        }
         const busy = g.players.filter(pid => playingCourtByPid[pid]);
         if (busy.length > 0) {
           const names = busy.map(pid => playersById[pid]?.name || '?').join(', ');
@@ -1564,7 +1719,7 @@
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               {session.queue.map((g, i) => {
-                const ready = isGameReady(g, session.courts);
+                const ready = isGameReady(g, session.courts, session.players);
                 const reason = ready ? null : reasonFor(g);
                 return (
                   <div key={g.id} style={{
@@ -1603,6 +1758,11 @@
 
     function QueuePanel({ session, updateSession }) {
       const [pickerTarget, setPickerTarget] = useState(null);
+      const [draggingGameId, setDraggingGameId] = useState(null);
+      const [dropTargetGameId, setDropTargetGameId] = useState(null);
+      const [autoAssignPending, setAutoAssignPending] = useState(false);
+      const [autoAssignError, setAutoAssignError] = useState('');
+      const autoAssignSyncing = useRef(false);
 
       const playersById = useMemo(() => {
         const m = {};
@@ -1618,6 +1778,56 @@
         });
         return m;
       }, [session.courts]);
+
+      const canAutoAssign = session.courts.some(c => c.players.length === 0)
+        && session.queue.some(game => isGameAssignable(game, session.courts, session.players));
+
+      useEffect(() => {
+        if (!session.autoAssignEnabled || !canAutoAssign || autoAssignSyncing.current) return;
+        autoAssignSyncing.current = true;
+        updateSession(autoAssignQueuedGames)
+          .then(saved => {
+            if (!saved) setAutoAssignError('Could not auto-assign queued games. Check your connection.');
+          })
+          .catch(error => {
+            console.error(error);
+            setAutoAssignError('Could not auto-assign queued games. Check your connection.');
+          })
+          .finally(() => { autoAssignSyncing.current = false; });
+      }, [session.autoAssignEnabled, canAutoAssign, session.queue, session.courts, session.players, updateSession]);
+
+      const toggleAutoAssign = async () => {
+        setAutoAssignError('');
+        setAutoAssignPending(true);
+        try {
+          const saved = await updateSession(s => ({ ...s, autoAssignEnabled: !s.autoAssignEnabled }));
+          if (!saved) setAutoAssignError('Could not save auto-assign setting. Check your connection.');
+        } catch (error) {
+          console.error(error);
+          setAutoAssignError('Could not save auto-assign setting. Check your connection.');
+        } finally {
+          setAutoAssignPending(false);
+        }
+      };
+
+      const handleQueueDrop = (targetGameId) => {
+        if (!draggingGameId || draggingGameId === targetGameId) {
+          setDraggingGameId(null);
+          setDropTargetGameId(null);
+          return;
+        }
+        updateSession(s => {
+          const fromIdx = s.queue.findIndex(game => game.id === draggingGameId);
+          const toIdx = s.queue.findIndex(game => game.id === targetGameId);
+          if (fromIdx < 0 || toIdx < 0) return s;
+          const queue = [...s.queue];
+          const [game] = queue.splice(fromIdx, 1);
+          queue.splice(toIdx, 0, game);
+          return { ...s, queue };
+        });
+        setDraggingGameId(null);
+        setDropTargetGameId(null);
+      };
 
       const removeFromQueue = (gameId) => {
         updateSession(s => {
@@ -1669,6 +1879,7 @@
         if (pickerTarget?.mode === 'edit') {
           const gameId = pickerTarget.gameId;
           updateSession(s => {
+            if (playerIds.some(pid => s.players.some(p => p.id === pid && p.checkedOutAt))) return s;
             const oldGame = s.queue.find(g => g.id === gameId);
             const oldPlayerIds = oldGame?.players || [];
             const removed = oldPlayerIds.filter(pid => !playerIds.includes(pid));
@@ -1686,11 +1897,14 @@
             return { ...s, queue: newQueue, players: newPlayers };
           });
         } else {
-          updateSession(s => ({
-            ...s,
-            queue: [...s.queue, { id: genId(), players: playerIds, teams, queuedAt: now }],
-            players: s.players.map(p => playerIds.includes(p.id) ? transitionToQueued(p, s.courts) : p),
-          }));
+          updateSession(s => {
+            if (playerIds.some(pid => s.players.some(p => p.id === pid && p.checkedOutAt))) return s;
+            return {
+              ...s,
+              queue: [...s.queue, { id: genId(), players: playerIds, teams, queuedAt: now }],
+              players: s.players.map(p => playerIds.includes(p.id) ? transitionToQueued(p, s.courts) : p),
+            };
+          });
         }
         setPickerTarget(null);
       };
@@ -1713,10 +1927,33 @@
                 Queue · {session.queue.length}
               </h2>
             </div>
-            <button onClick={() => setPickerTarget({ mode: 'queue' })} style={addQueueBtn}>
-              <Plus size={14} /> Add
-            </button>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <button
+                onClick={toggleAutoAssign}
+                disabled={autoAssignPending}
+                aria-pressed={!!session.autoAssignEnabled}
+                aria-busy={autoAssignPending}
+                style={{
+                  ...addQueueBtn,
+                  background: session.autoAssignEnabled ? 'var(--accent)' : 'var(--court-mid)',
+                  cursor: autoAssignPending ? 'wait' : 'pointer',
+                  opacity: autoAssignPending ? 0.65 : 1,
+                  whiteSpace: 'nowrap',
+                }}
+                title={session.autoAssignEnabled
+                  ? 'Automatic assignment is on. Click to disable.'
+                  : 'Automatic assignment is off. Click to enable.'}
+              >
+                <Play size={13} /> {session.autoAssignEnabled ? 'Disable auto-assign' : 'Enable auto-assign'}
+              </button>
+              <button onClick={() => setPickerTarget({ mode: 'queue' })} style={addQueueBtn}>
+                <Plus size={14} /> Add
+              </button>
+            </div>
           </div>
+          {autoAssignError && (
+            <div role="alert" style={{ fontSize: '12px', color: '#dc2f02', marginBottom: '8px' }}>{autoAssignError}</div>
+          )}
           {session.queue.length === 0 ? (
             <div style={emptyState}>
               <Shuttlecock size={32} tilt={-15} />
@@ -1731,16 +1968,49 @@
               alignItems: 'start',
             }}>
               {session.queue.map((game, i) => (
-                <QueueGameCard
+                <div
                   key={game.id}
-                  game={game}
-                  position={i + 1}
-                  playersById={playersById}
-                  playingCourtByPid={playingCourtByPid}
-                  onRemove={() => removeFromQueue(game.id)}
-                  onEdit={() => setPickerTarget({ mode: 'edit', gameId: game.id })}
-                  onSwapPartners={(src, dst) => swapPartners(game.id, src, dst)}
-                />
+                  onDragOver={e => {
+                    if (!draggingGameId || draggingGameId === game.id) return;
+                    e.preventDefault();
+                    setDropTargetGameId(game.id);
+                  }}
+                  onDragLeave={e => {
+                    if (!e.currentTarget.contains(e.relatedTarget) && dropTargetGameId === game.id) {
+                      setDropTargetGameId(null);
+                    }
+                  }}
+                  onDrop={e => {
+                    e.preventDefault();
+                    handleQueueDrop(game.id);
+                  }}
+                  style={{
+                    borderRadius: '12px',
+                    outline: dropTargetGameId === game.id ? '2px dashed var(--accent)' : 'none',
+                    opacity: draggingGameId === game.id ? 0.45 : 1,
+                  }}
+                >
+                  <QueueGameCard
+                    game={game}
+                    position={i + 1}
+                    playersById={playersById}
+                    playingCourtByPid={playingCourtByPid}
+                    isQueueDragging={draggingGameId === game.id}
+                    onQueueDragStart={(e) => {
+                      setDraggingGameId(game.id);
+                      setDropTargetGameId(null);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', game.id);
+                    }}
+                    onQueueDragEnd={() => {
+                      setDraggingGameId(null);
+                      setDropTargetGameId(null);
+                    }}
+                    onRemove={() => removeFromQueue(game.id)}
+                    onEdit={() => setPickerTarget({ mode: 'edit', gameId: game.id })}
+                    onSwapPartners={(src, dst) => swapPartners(game.id, src, dst)}
+                  />
+                </div>
               ))}
             </div>
           )}
@@ -1927,7 +2197,7 @@
     }
 
     // Queue card with drag-to-swap (desktop) + tap-two-players-to-swap (mobile).
-    function QueueGameCard({ game, position, playersById, playingCourtByPid = {}, onRemove, onEdit, onSwapPartners }) {
+    function QueueGameCard({ game, position, playersById, playingCourtByPid = {}, isQueueDragging, onQueueDragStart, onQueueDragEnd, onRemove, onEdit, onSwapPartners }) {
       const [dragging, setDragging] = useState(null);
       const [dragOverPid, setDragOverPid] = useState(null);
       const [tapSelected, setTapSelected] = useState(null);
@@ -2031,6 +2301,22 @@
         <div style={{ background: 'white', borderRadius: '12px', padding: '12px', border: '1px solid var(--border)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '8px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+              <div
+                draggable
+                onDragStart={onQueueDragStart}
+                onDragEnd={onQueueDragEnd}
+                title="Drag to change queue order"
+                aria-label={`Drag to reorder game ${position}`}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  color: 'var(--muted)',
+                  cursor: isQueueDragging ? 'grabbing' : 'grab',
+                  touchAction: 'none',
+                }}
+              >
+                <GripVertical size={16} />
+              </div>
               <div style={{
                 background: position === 1 ? 'var(--shuttle-tip)' : 'var(--court-mid)',
                 color: position === 1 ? '#0d2b1f' : 'var(--court-line)',
@@ -2098,6 +2384,317 @@
       );
       return { A: [sorted[0], sorted[3]], B: [sorted[1], sorted[2]] };
     };
+
+    // === MATCHMAKING ENGINE START ===
+    export const MATCHMAKING_CONFIG = {
+      weights: { wait: 30, games: 30, skill: 20, balance: 20 },
+      defaultRange: { below: 1, above: 1 },
+      rangeOverrides: {
+        1: { below: 0, above: 2 },
+        2: { below: 1, above: 2 },
+        3: { below: 2, above: 2 },
+        9: { below: 2, above: 0 },
+      },
+      maxCandidates: 20,
+      maxResults: 5,
+    };
+
+    const MATCHMAKING_SCORE_KEYS = ['wait', 'games', 'skill', 'balance'];
+
+    const toMatchmakingNumber = (value) => {
+      if (typeof value === 'string' && value.trim() === '') return 0;
+      if (typeof value !== 'number' && typeof value !== 'string') return 0;
+      const number = Number(value);
+      return Number.isFinite(number) ? number : 0;
+    };
+
+    const normalizedMatchmakingWeights = (weights) => {
+      if (!weights || MATCHMAKING_SCORE_KEYS.some(key =>
+        typeof weights[key] !== 'number' || !Number.isFinite(weights[key]) || weights[key] < 0
+      )) return { ...MATCHMAKING_CONFIG.weights };
+
+      const total = MATCHMAKING_SCORE_KEYS.reduce((sum, key) => sum + weights[key], 0);
+      if (!Number.isFinite(total) || total <= 0) return { ...MATCHMAKING_CONFIG.weights };
+      return Object.fromEntries(MATCHMAKING_SCORE_KEYS.map(key => [key, weights[key] * 100 / total]));
+    };
+
+    const matchmakingRangeValue = (value, fallback) =>
+      typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+
+    export function getCompatibleLevels(value, levels, config = MATCHMAKING_CONFIG) {
+      const targetValue = toMatchmakingNumber(value);
+      const defaultRange = {
+        below: matchmakingRangeValue(config?.defaultRange?.below, MATCHMAKING_CONFIG.defaultRange.below),
+        above: matchmakingRangeValue(config?.defaultRange?.above, MATCHMAKING_CONFIG.defaultRange.above),
+      };
+      const rangeOverrides = config?.rangeOverrides ?? MATCHMAKING_CONFIG.rangeOverrides;
+      const override = rangeOverrides[String(targetValue)] || {};
+      const below = matchmakingRangeValue(override.below, defaultRange.below);
+      const above = matchmakingRangeValue(override.above, defaultRange.above);
+      return (Array.isArray(levels) ? levels : []).filter(level => {
+        if (!level || typeof level !== 'object') return false;
+        const levelValue = toMatchmakingNumber(level.value);
+        return levelValue >= targetValue - below && levelValue <= targetValue + above;
+      });
+    }
+
+    export function getEligiblePlayers({ players = [], courts = [], queue = [], target = null } = {}) {
+      const editingGameId = target?.mode === 'edit' ? target.gameId : null;
+      const editingGame = editingGameId == null
+        ? null
+        : queue.find(game => game.id === editingGameId);
+      const editingGamePlayers = new Set(editingGame?.players || []);
+      const eligible = [];
+      const seenIds = new Set();
+
+      for (const player of Array.isArray(players) ? players : []) {
+        if (!player || player.id == null || seenIds.has(player.id)) continue;
+        const playerId = player.id;
+        if (player.checkedOutAt != null || player.status === 'checked_out') continue;
+
+        const courtIndexes = [];
+        (Array.isArray(courts) ? courts : []).forEach((court, index) => {
+          if (court?.players?.includes(playerId)) courtIndexes.push(index);
+        });
+        const isOnEditedCourt = target?.mode === 'editCourt'
+          && courtIndexes.includes(target.courtIdx);
+        if (courtIndexes.some(index => !isOnEditedCourt || index !== target.courtIdx)) continue;
+        if (courtIndexes.length > 0 && !isOnEditedCourt) continue;
+        if (player.status === 'playing' && !isOnEditedCourt) continue;
+
+        const memberships = (Array.isArray(queue) ? queue : []).filter(game =>
+          game?.players?.includes(playerId)
+        );
+        const isInEditedGame = editingGamePlayers.has(playerId);
+        const hasOtherQueueMembership = memberships.some(game =>
+          editingGameId == null || game.id !== editingGameId
+        );
+        if (hasOtherQueueMembership || (memberships.length > 0 && !isInEditedGame)) continue;
+        if (player.status === 'queued' && !isInEditedGame) continue;
+
+        seenIds.add(playerId);
+        eligible.push(player);
+      }
+      return eligible;
+    }
+
+    const matchmakingTimestamp = (value) => {
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value !== 'string' || value.trim() === '') return null;
+      const numeric = Number(value);
+      if (Number.isFinite(numeric)) return numeric;
+      const parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : null;
+    };
+
+    const compareMatchmakingIds = (left, right) => {
+      const a = String(left);
+      const b = String(right);
+      return a < b ? -1 : a > b ? 1 : 0;
+    };
+
+    const clampMatchmakingScore = value =>
+      Math.min(100, Math.max(0, Number.isFinite(value) ? value : 0));
+
+    export function recommendMatches({
+      players = [],
+      courts = [],
+      queue = [],
+      levels = [],
+      target = null,
+      now = Date.now(),
+      config = MATCHMAKING_CONFIG,
+    } = {}) {
+      const eligiblePlayers = getEligiblePlayers({ players, courts, queue, target });
+      if (eligiblePlayers.length < 4) return [];
+
+      const configuredLevels = Array.isArray(levels) ? levels : [];
+      const weights = normalizedMatchmakingWeights(config?.weights);
+      const maxCandidates = Number.isInteger(config?.maxCandidates) && config.maxCandidates >= 4
+        ? config.maxCandidates
+        : MATCHMAKING_CONFIG.maxCandidates;
+      const maxResults = Number.isInteger(config?.maxResults) && config.maxResults >= 0
+        ? config.maxResults
+        : MATCHMAKING_CONFIG.maxResults;
+      const currentTime = matchmakingTimestamp(now) ?? 0;
+      const editedGame = target?.mode === 'edit'
+        ? queue.find(game => game.id === target.gameId)
+        : null;
+
+      const getLevelValue = player => {
+        const configuredLevel = configuredLevels.find(level => level?.id === player.level)
+          || configuredLevels[0];
+        return toMatchmakingNumber(configuredLevel?.value);
+      };
+
+      const getWaitMinutes = player => {
+        const onEditedCourt = target?.mode === 'editCourt'
+          && courts[target.courtIdx]?.players?.includes(player.id);
+        if (onEditedCourt) return 0;
+
+        const lastGameEndedAt = matchmakingTimestamp(player.lastGameEndedAt);
+        const checkInAt = matchmakingTimestamp(player.checkInAt);
+        const joinedAt = matchmakingTimestamp(player.joinedAt);
+        const startTime = lastGameEndedAt ?? checkInAt ?? joinedAt ?? currentTime;
+        const queuedAt = editedGame?.players?.includes(player.id)
+          ? matchmakingTimestamp(player.queuedAt)
+          : null;
+        return Math.max(0, ((queuedAt ?? currentTime) - startTime) / 60000);
+      };
+
+      const rawPlayers = eligiblePlayers.map(player => ({
+        player,
+        id: player.id,
+        gamesPlayed: Math.max(0, toMatchmakingNumber(player.gamesPlayed)),
+        wait: getWaitMinutes(player),
+        levelValue: getLevelValue(player),
+      }));
+      const longestWait = Math.max(...rawPlayers.map(player => player.wait));
+      const fewestGames = Math.min(...rawPlayers.map(player => player.gamesPlayed));
+      const mostGames = Math.max(...rawPlayers.map(player => player.gamesPlayed));
+      const fairnessWeightTotal = weights.wait + weights.games;
+
+      const rankedPlayers = rawPlayers.map(player => ({
+        ...player,
+        waitScore: longestWait === 0 ? 100 : clampMatchmakingScore(player.wait / longestWait * 100),
+        gamesScore: mostGames === fewestGames
+          ? 100
+          : clampMatchmakingScore((mostGames - player.gamesPlayed) / (mostGames - fewestGames) * 100),
+        fairnessScore: fairnessWeightTotal === 0
+          ? 0
+          : (player.waitScore * weights.wait + player.gamesScore * weights.games) / fairnessWeightTotal,
+        checkInTime: matchmakingTimestamp(player.player.checkInAt)
+          ?? matchmakingTimestamp(player.player.joinedAt)
+          ?? Infinity,
+      })).sort((a, b) =>
+        Number(b.gamesPlayed === 0) - Number(a.gamesPlayed === 0) ||
+        b.fairnessScore - a.fairnessScore ||
+        b.wait - a.wait ||
+        (a.checkInTime < b.checkInTime ? -1 : a.checkInTime > b.checkInTime ? 1 : 0) ||
+        compareMatchmakingIds(a.id, b.id)
+      ).map((player, rankIndex) => ({ ...player, rankIndex }));
+
+      const compatibleValuesCache = new Map();
+      const compatibleValues = value => {
+        const key = String(value);
+        if (!compatibleValuesCache.has(key)) {
+          compatibleValuesCache.set(key, new Set(
+            getCompatibleLevels(value, configuredLevels, config).map(level => toMatchmakingNumber(level.value))
+          ));
+        }
+        return compatibleValuesCache.get(key);
+      };
+      const arePlayersCompatible = (left, right) =>
+        compatibleValues(left.levelValue).has(right.levelValue)
+        || compatibleValues(right.levelValue).has(left.levelValue);
+
+      const groupCompatibility = group => {
+        for (let i = 0; i < group.length; i++) {
+          for (let j = i + 1; j < group.length; j++) {
+            if (!arePlayersCompatible(group[i], group[j])) return false;
+          }
+        }
+        return true;
+      };
+
+      const scoreGroup = (group, compatible) => {
+        const wait = group.reduce((sum, player) => sum + player.waitScore, 0) / 4;
+        const games = group.reduce((sum, player) => sum + player.gamesScore, 0) / 4;
+        let skillTotal = 0;
+        let skillPairs = 0;
+        for (let i = 0; i < group.length; i++) {
+          for (let j = i + 1; j < group.length; j++) {
+            const difference = Math.abs(group[i].levelValue - group[j].levelValue);
+            skillTotal += arePlayersCompatible(group[i], group[j])
+              ? Math.max(0, 100 - 10 * difference)
+              : Math.max(0, 60 - 20 * difference);
+            skillPairs++;
+          }
+        }
+        const skill = skillPairs ? skillTotal / skillPairs : 0;
+        const balancedOrder = [...group].sort((a, b) =>
+          b.levelValue - a.levelValue || a.rankIndex - b.rankIndex
+        );
+        const teams = {
+          A: [balancedOrder[0].id, balancedOrder[3].id],
+          B: [balancedOrder[1].id, balancedOrder[2].id],
+        };
+        const levelById = new Map(group.map(player => [player.id, player.levelValue]));
+        const teamATotal = teams.A.reduce((sum, id) => sum + levelById.get(id), 0);
+        const teamBTotal = teams.B.reduce((sum, id) => sum + levelById.get(id), 0);
+        const balance = Math.max(0, 100 - 25 * Math.abs(teamATotal - teamBTotal));
+        const score = clampMatchmakingScore(
+          wait * weights.wait / 100
+          + games * weights.games / 100
+          + skill * weights.skill / 100
+          + balance * weights.balance / 100
+        );
+        let previousPartnerships = 0;
+        for (let i = 0; i < group.length; i++) {
+          for (let j = i + 1; j < group.length; j++) {
+            const count = Number(group[i].player.partnered?.[group[j].id]);
+            if (Number.isFinite(count) && count > 0) previousPartnerships += count;
+          }
+        }
+        const sortedIdKey = group.map(player => String(player.id)).sort(compareMatchmakingIds).join('\u0000');
+        return {
+          result: {
+            playerIds: group.map(player => player.id),
+            teams,
+            score,
+            breakdown: { wait, games, skill, balance },
+            compatible,
+          },
+          previousPartnerships,
+          sortedIdKey,
+        };
+      };
+
+      const generateGroups = (candidatePool, requireCompatible) => {
+        const groups = [];
+        const group = [candidatePool[0]];
+        const visit = startIndex => {
+          if (group.length === 4) {
+            const compatible = groupCompatibility(group);
+            if (!requireCompatible || compatible) groups.push(scoreGroup(group, compatible));
+            return;
+          }
+          for (let i = startIndex; i <= candidatePool.length - (4 - group.length); i++) {
+            group.push(candidatePool[i]);
+            visit(i + 1);
+            group.pop();
+          }
+        };
+        if (candidatePool.length >= 4) visit(1);
+        return groups;
+      };
+
+      const anchor = rankedPlayers[0];
+      const compatiblePool = [
+        anchor,
+        ...rankedPlayers.slice(1).filter(player => arePlayersCompatible(anchor, player)),
+      ].slice(0, maxCandidates);
+      let groups = generateGroups(compatiblePool, true);
+      if (groups.length === 0) {
+        groups = generateGroups(rankedPlayers.slice(0, maxCandidates), false)
+          .map(group => ({ ...group, result: { ...group.result, compatible: false } }));
+      }
+
+      const uniqueGroups = new Map();
+      groups.forEach(group => {
+        if (!uniqueGroups.has(group.sortedIdKey)) uniqueGroups.set(group.sortedIdKey, group);
+      });
+      return [...uniqueGroups.values()]
+        .sort((a, b) =>
+          Math.round(b.result.score) - Math.round(a.result.score) ||
+          a.previousPartnerships - b.previousPartnerships ||
+          b.result.score - a.result.score ||
+          compareMatchmakingIds(a.sortedIdKey, b.sortedIdKey)
+        )
+        .slice(0, maxResults)
+        .map(group => group.result);
+    }
+    // === MATCHMAKING ENGINE END ===
 
     function RecommendModal({ session, target, onClose, onConfirm }) {
       const isCourt = target?.mode === 'court';
@@ -2170,7 +2767,7 @@
       const otherQueueIdx = (pid) => session.queue.findIndex(g =>
         g.players.includes(pid) && (!isEdit || g.id !== target.gameId)
       );
-      const availablePlayers = session.players;
+      const availablePlayers = session.players.filter(p => !p.checkedOutAt);
 
       const now = Date.now();
       const scored = availablePlayers.map(p => {
@@ -2197,69 +2794,20 @@
         return { ...p, score: totalScore, waitTime: timeSinceLastGame };
       }).sort((a, b) => b.score - a.score);
 
-      // Smart Recommendation:
-      //   1. Always include the top-scoring player as anchor (rotation fairness —
-      //      they're guaranteed a spot). Score already deprioritises playing/queued
-      //      players, so the anchor is naturally an idle waiter when available.
-      //   2. Pick the other 3 by combinatorial search to MINIMISE:
-      //        a) skill-level spread across the whole 4 (level matching), and
-      //        b) total prior partnerships across all 6 pairs in the quartet
-      //           (prefer fresh pairings over rerunning the same team).
-      //      Wait time of the other 3 is a tiebreaker.
-      //
-      // NO eligibility filter — players currently on another court are still in
-      // the pool. They naturally fall to the bottom of the rankings via the
-      // status penalty in `scored`, but they can be recommended if the alternative
-      // is recycling the same 4 idle players again. The picker shows ON COURT /
-      // IN QUEUE badges, so the organiser sees the conflict and can confirm or pick.
+      // The engine recalculates from the session and edit target; scored remains
+      // separate because the picker uses it for player order and wait times.
       const recommended = useMemo(() => {
-        if (scored.length < 4) return scored.map(p => p.id);
-
-        // Anchor = #1 by individual deserves-to-play score.
-        const anchor = scored[0];
-        // Pool of candidates for the remaining 3 slots. Cap so the C(N,3) search
-        // stays fast even for large clubs: C(15,3) = 455 combos.
-        const others = scored.slice(1, Math.min(16, scored.length));
-
-        if (others.length < 3) return scored.slice(0, 4).map(p => p.id);
-
-        const W_LEVEL = 30;    // 1 level apart across the 4 = 30 point cost
-        const W_PARTNER = 50;  // 1 prior partnering between any pair = 50 point cost
-
-        let best = others.slice(0, 3);
-        let bestScore = -Infinity;
-
-        for (let i = 0; i < others.length - 2; i++) {
-          for (let j = i + 1; j < others.length - 1; j++) {
-            for (let k = j + 1; k < others.length; k++) {
-              const trio = [others[i], others[j], others[k]];
-              const q = [anchor, ...trio];
-
-              const lvls = q.map(p => getLevel(p.level).value);
-              const levelRange = Math.max(...lvls) - Math.min(...lvls);
-
-              let pairedSum = 0;
-              for (let a = 0; a < 4; a++) {
-                for (let b = a + 1; b < 4; b++) {
-                  pairedSum += q[a].partnered?.[q[b].id] || 0;
-                }
-              }
-
-              const trioWait = trio.reduce((s, p) =>
-                s + Math.min(p.waitTime ?? 999, 60), 0);
-
-              const score = trioWait - levelRange * W_LEVEL - pairedSum * W_PARTNER;
-
-              if (score > bestScore) {
-                bestScore = score;
-                best = trio;
-              }
-            }
-          }
-        }
-
-        return [anchor.id, ...best.map(p => p.id)];
-      }, [scored]);
+        const input = {
+          players: session.players,
+          courts: session.courts,
+          queue: session.queue,
+          levels: session.levels?.length ? session.levels : DEFAULT_LEVELS,
+          target,
+          now,
+        };
+        const matches = recommendMatches(input);
+        return matches[0]?.playerIds || getEligiblePlayers(input).map(player => player.id);
+      }, [session.players, session.courts, session.queue, session.levels, target]);
 
       const togglePlayer = (id) => {
         if (selected.includes(id)) {
@@ -2547,7 +3095,7 @@
       );
     }
 
-    function PlayersTab({ session, addPlayer, removePlayer, updatePlayer, onShowHistory }) {
+    function PlayersTab({ session, addPlayer, checkOutPlayer, removePlayer, updatePlayer, onShowHistory }) {
       // Default to a mid-strength level that actually exists in the current set.
       const defaultLevelId = (LEVELS.find(l => l.id === 'int_low') || LEVELS[Math.floor(LEVELS.length / 2)] || LEVELS[0]).id;
       const [name, setName] = useState('');
@@ -2582,7 +3130,11 @@
         setName('');
       };
 
-      const sortedPlayers = [...session.players].sort((a, b) => b.gamesPlayed - a.gamesPlayed || a.name.localeCompare(b.name));
+      const isPlayerCheckedOut = p => !!(p.checkedOutAt || p.status === 'checked_out');
+      const sortedPlayers = [...session.players].sort((a, b) =>
+        b.gamesPlayed - a.gamesPlayed ||
+        a.name.localeCompare(b.name)
+      );
 
       return (
         <div>
@@ -2652,21 +3204,26 @@
               {sortedPlayers.map(p => {
                 const lvl = getLevel(p.level);
                 const isEditing = editingId === p.id;
+                const checkedOut = isPlayerCheckedOut(p);
+                const isPlaying = session.courts.some(c => c.players.includes(p.id));
+                const payment = getPlayerPayment(session, p);
                 return (
                   <div key={p.id} style={{
-                    background: 'white',
+                    background: checkedOut ? '#f0f0f0' : 'white',
                     borderRadius: '10px',
                     padding: '10px',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '10px',
                     border: isEditing ? '2px solid #dc2f02' : '1px solid var(--border)',
+                    opacity: checkedOut ? 0.65 : 1,
                   }}>
                     <div style={{
                       width: '32px', height: '32px', borderRadius: '50%',
                       background: lvl.color, color: 'white',
                       display: 'flex', alignItems: 'center', justifyContent: 'center',
                       fontWeight: 800, fontSize: '11px', flexShrink: 0,
+                      filter: checkedOut ? 'grayscale(1)' : undefined,
                     }}>{lvl.short}</div>
                     <div
                       onClick={() => { if (!isEditing) onShowHistory?.(p.id); }}
@@ -2712,13 +3269,20 @@
                             <span style={{ fontWeight: 600, fontSize: '14px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, minWidth: 0 }}>
                               {p.name}
                             </span>
-                            {p.status !== 'idle' && <StatusBadge status={p.status} />}
+                            {(p.status !== 'idle' || checkedOut) && <StatusBadge status={checkedOut ? 'checked_out' : p.status} />}
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '11px', color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>
                             <span>{lvl.chip} · {p.gamesPlayed} game{p.gamesPlayed !== 1 ? 's' : ''}</span>
                             {p.status !== 'playing' && (
                               <WaitChip player={p} thresholds={session.waitThresholds} now={now} />
                             )}
+                          </div>
+                          <div className="mono" style={{ fontSize: '10px', color: 'var(--muted)', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
+                            <span>Check-in: {formatDateTime(p.checkInAt || p.joinedAt)}</span>
+                            {p.checkedOutAt && <span> · Check-out: {formatDateTime(p.checkedOutAt)}</span>}
+                          </div>
+                          <div className="mono" style={{ fontSize: '10px', color: 'var(--muted)', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
+                            To pay: {payment ? `${payment.currency}${payment.total.toFixed(2)}` : 'None yet'}
                           </div>
                         </>
                       )}
@@ -2731,6 +3295,23 @@
                         </>
                       ) : (
                         <>
+                          <button
+                            onClick={() => checkOutPlayer(p.id)}
+                            disabled={isPlaying || checkedOut}
+                            className="icon-btn-sm"
+                            style={{
+                              ...iconBtnSm,
+                              width: '76px',
+                              padding: '5px 4px',
+                              gap: '4px',
+                              color: isPlaying || checkedOut ? '#bbb' : 'var(--accent-deep)',
+                              cursor: isPlaying || checkedOut ? 'not-allowed' : 'pointer',
+                              fontSize: '10px',
+                              fontWeight: 700,
+                            }}
+                            title={checkedOut ? 'Player has checked out' : isPlaying ? 'Finish the current game before checking out' : `Check out ${p.name}`}
+                            aria-label={`Check out ${p.name}`}
+                          ><LogOut size={14} /> Check out</button>
                           <button onClick={() => startEdit(p)} className="icon-btn-sm" style={iconBtnSm} title="Edit name & level"><Pencil size={14} /></button>
                           <button onClick={() => removePlayer(p.id)} className="icon-btn-sm" style={iconBtnSm} title="Remove"><Trash2 size={14} /></button>
                         </>
@@ -2782,6 +3363,77 @@
           </div>
           <button onClick={onClose} style={{ ...btnSecondary, width: '100%' }}>Close</button>
         </Modal>
+      );
+    }
+
+    function MatchHistory({ matches = [], playerId, players = [] }) {
+      const playersById = {};
+      players.forEach(p => { playersById[p.id] = p; });
+      const visibleMatches = matches
+        .filter(match => !playerId || (match.players || []).some(p =>
+          (typeof p === 'string' ? p : p.id) === playerId
+        ))
+        .sort((a, b) => new Date(b.endedAt || 0).getTime() - new Date(a.endedAt || 0).getTime());
+
+      const resolvePlayer = (value, snapshotById) => {
+        if (value && typeof value === 'object') return value;
+        return snapshotById[value] || playersById[value] || { id: value, name: 'Unknown' };
+      };
+
+      return (
+        <div style={{ ...cardStyle, marginTop: '14px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+            <h3 className="display-font" style={{ fontSize: '17px', fontWeight: 700 }}>Match History</h3>
+            <span className="mono" style={{ fontSize: '10px', color: 'var(--muted)' }}>
+              {visibleMatches.length} match{visibleMatches.length === 1 ? '' : 'es'}
+            </span>
+          </div>
+          {visibleMatches.length === 0 ? (
+            <div style={{ ...emptyState, padding: '16px' }}>No completed matches yet</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '520px', overflowY: 'auto' }}>
+              {visibleMatches.map((match, idx) => {
+                const snapshotById = {};
+                (match.players || []).forEach(p => {
+                  if (p && typeof p === 'object' && p.id) snapshotById[p.id] = p;
+                });
+                const playerIds = (match.players || []).map(p => typeof p === 'string' ? p : p.id);
+                const teamA = (match.teams?.A?.length ? match.teams.A : playerIds.slice(0, 2))
+                  .map(pid => resolvePlayer(pid, snapshotById));
+                const teamB = (match.teams?.B?.length ? match.teams.B : playerIds.slice(2))
+                  .map(pid => resolvePlayer(pid, snapshotById));
+                const teamNames = team => team
+                  .map(p => `${p.name}${playerId === p.id ? ' (you)' : ''}`)
+                  .join(' & ') || '—';
+
+                return (
+                  <div key={match.id || `${match.endedAt || 'match'}-${idx}`} style={{
+                    background: 'white',
+                    border: '1px solid var(--border)',
+                    borderRadius: '10px',
+                    padding: '10px 12px',
+                  }}>
+                    <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', fontSize: '10px', color: 'var(--muted)', marginBottom: '8px' }}>
+                      <span>{match.court ? `Court ${match.court}` : 'Completed match'}</span>
+                      <span>{formatDateTime(match.endedAt)}</span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center', gap: '8px', fontSize: '12px' }}>
+                      <div>
+                        <div className="mono" style={{ fontSize: '9px', color: 'var(--muted)', marginBottom: '3px' }}>TEAM A</div>
+                        <div>{teamNames(teamA)}</div>
+                      </div>
+                      <span className="mono" style={{ fontSize: '10px', color: 'var(--muted)' }}>vs</span>
+                      <div>
+                        <div className="mono" style={{ fontSize: '9px', color: 'var(--muted)', marginBottom: '3px' }}>TEAM B</div>
+                        <div>{teamNames(teamB)}</div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       );
     }
 
@@ -3124,6 +3776,7 @@
         idle: { label: 'Idle', bg: '#f0ede5', color: '#666' },
         queued: { label: 'Queued', bg: '#fff4ef', color: '#dc2f02' },
         playing: { label: 'Playing', bg: '#cae9ff', color: '#023e8a' },
+        checked_out: { label: 'Checked out', bg: '#ececec', color: '#666' },
       };
       const s = map[status] || map.idle;
       return (
@@ -3251,11 +3904,13 @@
       const [savedTick, setSavedTick] = useState(false);
       const [courtError, setCourtError] = useState('');
       const [confirmEnd, setConfirmEnd] = useState(false);
-      const [currency, setCurrency] = useState('₱');
-      const [courtFee, setCourtFee] = useState('');
-      const [courtFeeMode, setCourtFeeMode] = useState('divide'); // 'divide' | 'flat'
-      const [shuttleCost, setShuttleCost] = useState('');
-      const [costPerGame, setCostPerGame] = useState('');
+      const [currency, setCurrency] = useState(() => session.costSettings?.currency || DEFAULT_COST_SETTINGS.currency);
+      const [courtFee, setCourtFee] = useState(() => String(session.costSettings?.courtFee ?? DEFAULT_COST_SETTINGS.courtFee));
+      const [courtFeeMode, setCourtFeeMode] = useState(() => session.costSettings?.courtFeeMode || DEFAULT_COST_SETTINGS.courtFeeMode);
+      const [shuttleCost, setShuttleCost] = useState(() => String(session.costSettings?.shuttleCost ?? DEFAULT_COST_SETTINGS.shuttleCost));
+      const [costPerGame, setCostPerGame] = useState(() => String(session.costSettings?.costPerGame ?? DEFAULT_COST_SETTINGS.costPerGame));
+      const [costSavedTick, setCostSavedTick] = useState(false);
+      const [costError, setCostError] = useState('');
       const [nameDraft, setNameDraft] = useState(session.name);
       const [nameSavedTick, setNameSavedTick] = useState(false);
 
@@ -3277,6 +3932,109 @@
         } catch {}
         setNameSavedTick(true);
         setTimeout(() => setNameSavedTick(false), 1500);
+      };
+
+      const costSettings = {
+        currency: currency.trim() || DEFAULT_COST_SETTINGS.currency,
+        courtFee,
+        courtFeeMode,
+        shuttleCost,
+        costPerGame,
+      };
+      const savedCostSettings = { ...DEFAULT_COST_SETTINGS, ...(session.costSettings || {}) };
+      const costSettingsDirty =
+        costSettings.currency !== savedCostSettings.currency ||
+        costSettings.courtFee !== String(savedCostSettings.courtFee ?? '') ||
+        costSettings.courtFeeMode !== savedCostSettings.courtFeeMode ||
+        costSettings.shuttleCost !== String(savedCostSettings.shuttleCost ?? '') ||
+        costSettings.costPerGame !== String(savedCostSettings.costPerGame ?? '');
+
+      const saveCostSettings = async () => {
+        setCostError('');
+        const saved = await updateSession(s => ({ ...s, costSettings, costSettingsSaved: true }));
+        if (!saved) {
+          setCostError('Could not save cost settings. Check the connection and try again.');
+          return;
+        }
+        setCostSavedTick(true);
+        setTimeout(() => setCostSavedTick(false), 1500);
+      };
+
+      const numPlayers = session.players.length;
+      const numShuttles = session.shuttlecocksUsed || 0;
+      const totalGameSlots = session.players.reduce((sum, p) => sum + (p.gamesPlayed || 0), 0);
+      const totalGames = Math.round(totalGameSlots / 4);
+      const nonNegativeNumber = value => {
+        const parsed = parseFloat(value);
+        return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+      };
+      const feeInput = nonNegativeNumber(courtFee);
+      const shuttleEach = nonNegativeNumber(shuttleCost);
+      const perGame = nonNegativeNumber(costPerGame);
+      const courtShare = courtFeeMode === 'divide'
+        ? (numPlayers > 0 ? feeInput / numPlayers : 0)
+        : feeInput;
+      const courtFeeTotal = courtFeeMode === 'divide' ? feeInput : feeInput * numPlayers;
+      const shuttleTotal = numShuttles * shuttleEach;
+      const shuttleShare = numPlayers > 0 ? shuttleTotal / numPlayers : 0;
+      const gameTotal = perGame * totalGameSlots;
+      const totalCost = courtFeeTotal + shuttleTotal + gameTotal;
+      const avgPerPlayer = numPlayers > 0 ? totalCost / numPlayers : 0;
+      const breakdown = session.players.map(p => {
+        const games = p.gamesPlayed || 0;
+        const gameShare = perGame * games;
+        return {
+          id: p.id, name: p.name, level: p.level, games,
+          courtShare, shuttleShare, gameShare,
+          total: courtShare + shuttleShare + gameShare,
+        };
+      }).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+
+      const costSummary = {
+        players: numPlayers,
+        games: totalGames,
+        shuttles: numShuttles,
+        currency: costSettings.currency,
+        courtFee: courtFeeTotal,
+        courtFeeMode,
+        courtFeeInput: feeInput,
+        courtShare,
+        shuttleCost: shuttleEach,
+        shuttleTotal,
+        shuttleShare,
+        costPerGame: perGame,
+        gameTotal,
+        total: totalCost,
+        perPlayer: avgPerPlayer,
+        breakdown,
+      };
+      const fmt = n => `${costSettings.currency}${n.toFixed(2)}`;
+      const feeModeBtn = (mode, label) => (
+        <button
+          onClick={() => setCourtFeeMode(mode)}
+          style={{
+            flex: 1, padding: '7px 8px', borderRadius: '8px', fontSize: '12px', fontWeight: 600,
+            cursor: 'pointer', border: courtFeeMode === mode ? '1px solid var(--accent-deep)' : '1px solid var(--border)',
+            background: courtFeeMode === mode ? 'var(--accent-deep)' : 'white',
+            color: courtFeeMode === mode ? 'white' : 'var(--ink-soft)',
+          }}
+        >{label}</button>
+      );
+
+      const handleConfirm = async () => {
+        setCostError('');
+        const hasConfiguredCost = [courtFee, shuttleCost, costPerGame]
+          .some(value => String(value).trim() !== '');
+        const settingsSaved = await updateSession(s => ({
+          ...s,
+          costSettings,
+          costSettingsSaved: s.costSettingsSaved || hasConfiguredCost,
+        }));
+        if (!settingsSaved) {
+          setCostError('Could not save cost settings. Check the connection and try again.');
+          return;
+        }
+        await endSession(costSummary);
       };
 
       const nameDirty = nameDraft.trim() !== session.name && nameDraft.trim().length > 0;
@@ -3407,200 +4165,141 @@
 
           <LevelsEditorCard session={session} updateSession={updateSession} />
 
-          {endSession && (() => {
-            const numPlayers = session.players.length;
-            const numShuttles = session.shuttlecocksUsed || 0;
-            // Each player's gamesPlayed counts the games THEY took part in. The
-            // sum across all players = 4 × distinct games (4 players per game).
-            const totalGameSlots = session.players.reduce((s, p) => s + (p.gamesPlayed || 0), 0);
-            const totalGames = Math.round(totalGameSlots / 4);
+          <div style={cardStyle}>
+            <h3 className="display-font" style={{ fontSize: '17px', fontWeight: 700, marginBottom: '4px' }}>Session Costs</h3>
+            <p style={{ fontSize: '12px', color: '#888', marginBottom: '12px' }}>
+              Set charges and review the live summary before ending. Checked-out players remain included in the current cost split.
+            </p>
 
-            const feeInput = parseFloat(courtFee) || 0;
-            const shuttleEach = parseFloat(shuttleCost) || 0;
-            const perGame = parseFloat(costPerGame) || 0;
-            const fmt = (n) => `${currency}${n.toFixed(2)}`;
-
-            // Court fee: either split the total evenly, or charge a flat amount
-            // to every player.
-            const courtShare = courtFeeMode === 'divide'
-              ? (numPlayers > 0 ? feeInput / numPlayers : 0)
-              : feeInput;
-            const courtFeeTotal = courtFeeMode === 'divide' ? feeInput : feeInput * numPlayers;
-
-            // Shuttlecocks: total cost split evenly across players.
-            const shuttleTotal = numShuttles * shuttleEach;
-            const shuttleShare = numPlayers > 0 ? shuttleTotal / numPlayers : 0;
-
-            // Cost per game: charged per player by the number of games THEY
-            // played — heavier players pay more (the "Q-ing summary").
-            const gameTotal = perGame * totalGameSlots;
-
-            const totalCost = courtFeeTotal + shuttleTotal + gameTotal;
-            const avgPerPlayer = numPlayers > 0 ? totalCost / numPlayers : 0;
-
-            // Per-player breakdown, sorted by amount owed (most first).
-            const breakdown = session.players.map(p => {
-              const games = p.gamesPlayed || 0;
-              const gameShare = perGame * games;
-              return {
-                id: p.id, name: p.name, level: p.level, games,
-                courtShare, shuttleShare, gameShare,
-                total: courtShare + shuttleShare + gameShare,
-              };
-            }).sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
-
-            const handleConfirm = () => endSession({
-              players: numPlayers,
-              games: totalGames,
-              shuttles: numShuttles,
-              currency,
-              courtFee: courtFeeTotal,
-              courtFeeMode,
-              courtFeeInput: feeInput,
-              courtShare,
-              shuttleCost: shuttleEach,
-              shuttleTotal,
-              shuttleShare,
-              costPerGame: perGame,
-              gameTotal,
-              total: totalCost,
-              perPlayer: avgPerPlayer,
-              breakdown,
-            });
-
-            const feeModeBtn = (mode, label) => (
-              <button
-                onClick={() => setCourtFeeMode(mode)}
-                style={{
-                  flex: 1, padding: '7px 8px', borderRadius: '8px', fontSize: '12px', fontWeight: 600,
-                  cursor: 'pointer', border: courtFeeMode === mode ? '1px solid var(--accent-deep)' : '1px solid var(--border)',
-                  background: courtFeeMode === mode ? 'var(--accent-deep)' : 'white',
-                  color: courtFeeMode === mode ? 'white' : 'var(--ink-soft)',
-                }}
-              >{label}</button>
-            );
-
-            return (
-              <div style={{ ...cardStyle, border: '1px solid #f5d5cc' }}>
-                <h3 className="display-font" style={{ fontSize: '17px', fontWeight: 700, marginBottom: '4px' }}>End Session</h3>
-                <p style={{ fontSize: '12px', color: '#888', marginBottom: '12px' }}>
-                  Closes the session for everyone. A roster + cost summary is saved, and players can still scan the QR code to see what they owe.
-                </p>
-
-                {!confirmEnd ? (
-                  <button onClick={() => setConfirmEnd(true)} style={{ ...btnSecondary, width: '100%', color: '#dc2f02', borderColor: '#f5d5cc' }}>
-                    <Trash2 size={16} /> End Session
-                  </button>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                    <div className="mono" style={{ fontSize: '10px', letterSpacing: '0.14em', textTransform: 'uppercase', color: 'var(--accent-deep)', fontWeight: 700 }}>
-                      Court Sharing
-                    </div>
-
-                    <div style={{ display: 'grid', gridTemplateColumns: '70px 1fr', gap: '8px' }}>
-                      <div>
-                        <label style={labelStyle}>Currency</label>
-                        <input
-                          value={currency}
-                          onChange={e => setCurrency(e.target.value)}
-                          placeholder="₱"
-                          style={{ ...inputStyle, textAlign: 'center' }}
-                        />
-                      </div>
-                      <div>
-                        <label style={labelStyle}>{courtFeeMode === 'divide' ? 'Court fee (total)' : 'Court fee (per player)'}</label>
-                        <input
-                          type="number"
-                          inputMode="decimal"
-                          min="0"
-                          step="any"
-                          value={courtFee}
-                          onChange={e => setCourtFee(e.target.value)}
-                          placeholder={courtFeeMode === 'divide' ? '500' : '60'}
-                          style={inputStyle}
-                        />
-                      </div>
-                    </div>
-                    <div style={{ display: 'flex', gap: '6px' }}>
-                      {feeModeBtn('divide', 'Divide among players')}
-                      {feeModeBtn('flat', 'Per player')}
-                    </div>
-
-                    <div>
-                      <label style={labelStyle}>Cost per shuttlecock</label>
-                      <input
-                        type="number"
-                        inputMode="decimal"
-                        min="0"
-                        step="any"
-                        value={shuttleCost}
-                        onChange={e => setShuttleCost(e.target.value)}
-                        placeholder="50"
-                        style={inputStyle}
-                      />
-                      <p style={{ fontSize: '11px', color: '#999', margin: '4px 2px 0' }}>Total shuttle cost is split evenly across players.</p>
-                    </div>
-
-                    <div className="mono" style={{ fontSize: '10px', letterSpacing: '0.14em', textTransform: 'uppercase', color: 'var(--accent-deep)', fontWeight: 700, marginTop: '4px' }}>
-                      Q-ing Summary
-                    </div>
-                    <div>
-                      <label style={labelStyle}>Cost per game (per player)</label>
-                      <input
-                        type="number"
-                        inputMode="decimal"
-                        min="0"
-                        step="any"
-                        value={costPerGame}
-                        onChange={e => setCostPerGame(e.target.value)}
-                        placeholder="25"
-                        style={inputStyle}
-                      />
-                      <p style={{ fontSize: '11px', color: '#999', margin: '4px 2px 0' }}>Each player pays this for every game they played.</p>
-                    </div>
-
-                    <div style={{ background: 'var(--cream-warm)', borderRadius: '12px', padding: '12px 14px', fontSize: '13px', fontVariantNumeric: 'tabular-nums' }}>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', rowGap: '4px', columnGap: '12px', color: 'var(--ink-soft)' }}>
-                        <span>Players</span><span style={{ textAlign: 'right' }}>{numPlayers}</span>
-                        <span>Shuttlecocks used</span><span style={{ textAlign: 'right' }}>{numShuttles}</span>
-                      </div>
-                      <div style={{ borderTop: '1px dashed var(--border)', margin: '8px 0' }} />
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', rowGap: '4px', columnGap: '12px', color: 'var(--ink-soft)' }}>
-                        <span>{courtFeeMode === 'flat' ? 'Court fee (per player)' : 'Court fee'}</span><span style={{ textAlign: 'right' }}>{fmt(courtFeeMode === 'flat' ? courtShare : courtFeeTotal)}</span>
-                        <span>Shuttles ({fmt(shuttleEach)}/shuttle)</span><span style={{ textAlign: 'right' }}>{fmt(shuttleTotal)}</span>
-                        <span>Cost per game</span><span style={{ textAlign: 'right' }}>{fmt(perGame)}</span>
-                      </div>
-
-                      {numPlayers > 0 && (
-                        <>
-                          <div style={{ borderTop: '1px dashed var(--border)', margin: '8px 0' }} />
-                          <div className="mono" style={{ fontSize: '9px', letterSpacing: '0.12em', textTransform: 'uppercase', color: '#999', marginBottom: '6px' }}>Payment per player</div>
-                          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', rowGap: '3px', columnGap: '12px', color: 'var(--ink-soft)' }}>
-                            {breakdown.map(b => (
-                              <React.Fragment key={b.id}>
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.name} <span style={{ color: '#aaa' }}>· {b.games}g</span></span>
-                                <span style={{ textAlign: 'right', fontWeight: 600 }}>{fmt(b.total)}</span>
-                              </React.Fragment>
-                            ))}
-                          </div>
-                        </>
-                      )}
-
-                      <div style={{ borderTop: '1px solid var(--border)', margin: '8px 0' }} />
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', rowGap: '4px', columnGap: '12px', fontWeight: 700, color: 'var(--ink)' }}>
-                        <span>Total</span><span style={{ textAlign: 'right' }}>{fmt(totalCost)}</span>
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                      <button onClick={() => setConfirmEnd(false)} style={{ ...btnSecondary, flex: 1 }}>Cancel</button>
-                      <button onClick={handleConfirm} style={{ ...btnPrimary, flex: 1, background: '#dc2f02', color: 'white' }}>End & Save Summary</button>
-                    </div>
-                  </div>
-                )}
+            <div style={{ display: 'grid', gridTemplateColumns: '70px 1fr', gap: '8px' }}>
+              <div>
+                <label style={labelStyle}>Currency</label>
+                <input
+                  value={currency}
+                  onChange={e => setCurrency(e.target.value)}
+                  placeholder="₱"
+                  style={{ ...inputStyle, textAlign: 'center' }}
+                />
               </div>
-            );
-          })()}
+              <div>
+                <label style={labelStyle}>{courtFeeMode === 'divide' ? 'Court fee (total)' : 'Court fee (per player)'}</label>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min="0"
+                  step="any"
+                  value={courtFee}
+                  onChange={e => setCourtFee(e.target.value)}
+                  placeholder={courtFeeMode === 'divide' ? '500' : '60'}
+                  style={inputStyle}
+                />
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '6px', marginBottom: '12px' }}>
+              {feeModeBtn('divide', 'Divide among players')}
+              {feeModeBtn('flat', 'Per player')}
+            </div>
+
+            <div style={{ marginBottom: '12px' }}>
+              <label style={labelStyle}>Cost per shuttlecock</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="any"
+                value={shuttleCost}
+                onChange={e => setShuttleCost(e.target.value)}
+                placeholder="50"
+                style={inputStyle}
+              />
+              <p style={{ fontSize: '11px', color: '#999', margin: '4px 2px 0' }}>Total shuttle cost is split evenly across players.</p>
+            </div>
+
+            <div style={{ marginBottom: '12px' }}>
+              <label style={labelStyle}>Cost per game (per player)</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="any"
+                value={costPerGame}
+                onChange={e => setCostPerGame(e.target.value)}
+                placeholder="25"
+                style={inputStyle}
+              />
+              <p style={{ fontSize: '11px', color: '#999', margin: '4px 2px 0' }}>Each player pays this for every game they played.</p>
+            </div>
+
+            <div style={{ background: 'var(--cream-warm)', borderRadius: '12px', padding: '12px 14px', fontSize: '13px', fontVariantNumeric: 'tabular-nums', marginBottom: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', rowGap: '4px', columnGap: '12px', color: 'var(--ink-soft)' }}>
+                <span>Players</span><span style={{ textAlign: 'right' }}>{numPlayers}</span>
+                <span>Games</span><span style={{ textAlign: 'right' }}>{totalGames}</span>
+                <span>Shuttlecocks used</span><span style={{ textAlign: 'right' }}>{numShuttles}</span>
+              </div>
+              <div style={{ borderTop: '1px dashed var(--border)', margin: '8px 0' }} />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', rowGap: '4px', columnGap: '12px', color: 'var(--ink-soft)' }}>
+                <span>{courtFeeMode === 'flat' ? 'Court fee (per player)' : 'Court fee'}</span>
+                <span style={{ textAlign: 'right' }}>{fmt(courtFeeMode === 'flat' ? courtShare : courtFeeTotal)}</span>
+                <span>Shuttles ({fmt(shuttleEach)}/shuttle)</span><span style={{ textAlign: 'right' }}>{fmt(shuttleTotal)}</span>
+                <span>Cost per game</span><span style={{ textAlign: 'right' }}>{fmt(perGame)}</span>
+              </div>
+
+              {numPlayers > 0 && (
+                <>
+                  <div style={{ borderTop: '1px dashed var(--border)', margin: '8px 0' }} />
+                  <div className="mono" style={{ fontSize: '9px', letterSpacing: '0.12em', textTransform: 'uppercase', color: '#999', marginBottom: '6px' }}>Payment per player</div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', rowGap: '3px', columnGap: '12px', color: 'var(--ink-soft)' }}>
+                    {breakdown.map(b => (
+                      <React.Fragment key={b.id}>
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.name} <span style={{ color: '#aaa' }}>· {b.games}g</span></span>
+                        <span style={{ textAlign: 'right', fontWeight: 600 }}>{fmt(b.total)}</span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              <div style={{ borderTop: '1px solid var(--border)', margin: '8px 0' }} />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', rowGap: '4px', columnGap: '12px', fontWeight: 700, color: 'var(--ink)' }}>
+                <span>Total</span><span style={{ textAlign: 'right' }}>{fmt(totalCost)}</span>
+              </div>
+            </div>
+
+            <button
+              onClick={saveCostSettings}
+              disabled={!costSettingsDirty && !costSavedTick}
+              style={{ ...btnPrimary, width: '100%', opacity: (costSettingsDirty || costSavedTick) ? 1 : 0.5 }}
+            >
+              {costSavedTick ? <><Check size={16} /> Saved</> : 'Save Cost Settings'}
+            </button>
+            {costError && <div role="alert" style={{ fontSize: '12px', color: '#dc2f02', marginTop: '8px' }}>{costError}</div>}
+          </div>
+
+          {endSession && (
+            <div style={{ ...cardStyle, border: '1px solid #f5d5cc' }}>
+              <h3 className="display-font" style={{ fontSize: '17px', fontWeight: 700, marginBottom: '4px' }}>End Session</h3>
+              <p style={{ fontSize: '12px', color: '#888', marginBottom: '12px' }}>
+                The cost summary above is ready to review. Ending closes the session for everyone.
+              </p>
+
+              {!confirmEnd ? (
+                <button onClick={() => setConfirmEnd(true)} style={{ ...btnSecondary, width: '100%', color: '#dc2f02', borderColor: '#f5d5cc' }}>
+                  <Trash2 size={16} /> End Session
+                </button>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <div style={{ background: 'var(--cream-warm)', borderRadius: '10px', padding: '10px 12px', fontSize: '13px', display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                    <span>Confirm final total</span><strong>{fmt(totalCost)}</strong>
+                  </div>
+                  <p style={{ fontSize: '11px', color: '#999' }}>You can still adjust the cost settings above before confirming.</p>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button onClick={() => setConfirmEnd(false)} style={{ ...btnSecondary, flex: 1 }}>Cancel</button>
+                    <button onClick={handleConfirm} style={{ ...btnPrimary, flex: 1, background: '#dc2f02', color: 'white' }}>End & Save Summary</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       );
     }
@@ -3702,8 +4401,9 @@
       // per-player breakdown.
       if (session.ended) {
         const sm = session.summary;
+        const hasPaymentSummary = hasSavedCostSettings(session);
         const fmtC = (n) => `${sm?.currency || ''}${(n ?? 0).toFixed(2)}`;
-        const mine = sm?.breakdown?.find(b => b.id === selectedPlayerId);
+        const mine = hasPaymentSummary ? sm?.breakdown?.find(b => b.id === selectedPlayerId) : null;
         const pickMe = (b) => {
           setPlayerName(b.name);
           setSelectedPlayerId(b.id);
@@ -3713,9 +4413,9 @@
           <div>
             <Header title={session.name} subtitle="Session ended" onBack={onBack} />
             <div style={{ maxWidth: '480px', margin: '0 auto', padding: '0 20px 40px' }}>
-              {!sm ? (
+              {!sm || !hasPaymentSummary ? (
                 <div style={{ ...cardStyle, marginTop: '16px' }}>
-                  <div style={emptyState}>This session has ended. No cost summary was recorded.</div>
+                  <div style={emptyState}>{sm ? 'Player payment: None yet' : 'This session has ended. Player payment: None yet.'}</div>
                 </div>
               ) : (
                 <>
@@ -3795,6 +4495,11 @@
                   </div>
                 </>
               )}
+              <MatchHistory
+                matches={session.matchHistory || []}
+                playerId={selectedPlayerId || undefined}
+                players={session.players}
+              />
             </div>
           </div>
         );
@@ -3846,6 +4551,7 @@
                   </div>
                 )}
               </div>
+              <MatchHistory matches={session.matchHistory || []} players={session.players} />
             </div>
           </div>
         );
@@ -3853,6 +4559,8 @@
 
       const me = session.players.find(p => p.id === selectedPlayerId);
       const myLevel = me ? getLevel(me.level) : null;
+      const isCheckedOut = !!me?.checkedOutAt;
+      const myPayment = me ? getPlayerPayment(session, me) : null;
 
       const myNextQueueIdx = session.queue.findIndex(g => g.players.includes(selectedPlayerId));
       const amIPlaying = session.courts.some(c => c.players.includes(selectedPlayerId));
@@ -3881,17 +4589,19 @@
                   padding: '20px',
                   background: amIPlaying
                     ? 'linear-gradient(160deg, #14503a 0%, #0d2b1f 100%)'
-                    : myNextQueueIdx === 0
-                      ? 'linear-gradient(160deg, #f4c430 0%, #d9941a 100%)'
-                      : myNextQueueIdx > 0
-                        ? 'linear-gradient(160deg, #fef9e7 0%, #f6efde 100%)'
-                        : 'white',
-                  color: amIPlaying ? 'var(--court-line)' : myNextQueueIdx === 0 ? '#0d2b1f' : 'var(--ink)',
-                  border: amIPlaying ? '1px solid rgba(244,236,214,0.15)' : myNextQueueIdx >= 0 ? 'none' : '1px solid var(--border)',
+                    : isCheckedOut
+                      ? '#ececec'
+                      : myNextQueueIdx === 0
+                        ? 'linear-gradient(160deg, #f4c430 0%, #d9941a 100%)'
+                        : myNextQueueIdx > 0
+                          ? 'linear-gradient(160deg, #fef9e7 0%, #f6efde 100%)'
+                          : 'white',
+                  color: amIPlaying ? 'var(--court-line)' : myNextQueueIdx === 0 && !isCheckedOut ? '#0d2b1f' : 'var(--ink)',
+                  border: amIPlaying ? '1px solid rgba(244,236,214,0.15)' : myNextQueueIdx >= 0 && !isCheckedOut ? 'none' : '1px solid var(--border)',
                   boxShadow: '0 8px 24px rgba(13,43,31,0.1)',
                 }}>
                   <div className="mono" style={{ fontSize: '10px', letterSpacing: '0.16em', textTransform: 'uppercase', opacity: 0.7, marginBottom: '4px' }}>
-                    {amIPlaying ? 'You are on court' : myNextQueueIdx === 0 ? 'You are up next' : myNextQueueIdx > 0 ? 'In the queue' : 'Waiting for queue'}
+                    {isCheckedOut ? 'Checked out' : amIPlaying ? 'You are on court' : myNextQueueIdx === 0 ? 'You are up next' : myNextQueueIdx > 0 ? 'In the queue' : 'Waiting for queue'}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '14px' }}>
                     <div style={{
@@ -3902,7 +4612,7 @@
                     }} className="display-font">{myLevel.short}</div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div className="display-font" style={{ fontSize: '24px', fontWeight: 800, lineHeight: 1.05 }}>
-                        {amIPlaying ? `Court ${myCourtIdx + 1}` : myNextQueueIdx === 0 ? "You're up!" : myNextQueueIdx > 0 ? `${myNextQueueIdx + 1}${ordinal(myNextQueueIdx + 1)} in queue` : 'Idle'}
+                        {isCheckedOut ? 'Checked out' : amIPlaying ? `Court ${myCourtIdx + 1}` : myNextQueueIdx === 0 ? "You're up!" : myNextQueueIdx > 0 ? `${myNextQueueIdx + 1}${ordinal(myNextQueueIdx + 1)} in queue` : 'Idle'}
                       </div>
                       <div style={{ fontSize: '13px', opacity: 0.75, marginTop: '2px' }}>{me.name} · {myLevel.label}</div>
                     </div>
@@ -3927,6 +4637,7 @@
                       const myCourt = amIPlaying ? session.courts[myCourtIdx] : null;
                       const liveLabel = myCourt && myCourt.startedAt
                         ? `On court for ${formatElapsed(myCourt.startedAt, now)}`
+                        : isCheckedOut ? `Checked out ${formatDateTime(me.checkedOutAt)}`
                         : !amIPlaying ? formatWait(me, now) : null;
                       return liveLabel && (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', opacity: 0.9 }} className="mono">
@@ -3950,6 +4661,9 @@
                     })()}
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', opacity: 0.85 }}>
                       <Trophy size={12} /> {me.gamesPlayed} game{me.gamesPlayed !== 1 ? 's' : ''} played today
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', opacity: 0.85 }}>
+                      Estimated payment: <strong>{myPayment ? `${myPayment.currency}${myPayment.total.toFixed(2)}` : 'None yet'}</strong>
                     </div>
                   </div>
                 </div>
@@ -4056,6 +4770,11 @@
                   })}
                 </div>
               )}
+              <MatchHistory
+                matches={session.matchHistory || []}
+                playerId={selectedPlayerId}
+                players={session.players}
+              />
             </main>
           </div>
         </div>

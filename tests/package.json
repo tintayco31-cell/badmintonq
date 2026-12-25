@@ -6,6 +6,7 @@
   "description": "End-to-end tests for the Smash Queue badminton app",
   "scripts": {
     "test": "playwright test",
+    "test:unit": "node --test matchmaking.unit.mjs",
     "test:headed": "playwright test --headed",
     "test:ui": "playwright test --ui",
     "report": "playwright show-report",

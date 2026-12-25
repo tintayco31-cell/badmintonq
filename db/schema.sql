@@ -1,6 +1,6 @@
 -- Smash Queue — initial schema
 -- Run this once in your Supabase project's SQL editor (Project → SQL Editor → New query).
--- Safe to re-run: uses IF NOT EXISTS and DROP/CREATE for policies.
+-- Safe to re-run: creates default policies only when no sessions policies exist.
 
 -- One row per session. Everything (players, courts, queue, partner/opponent history,
 -- wait-time thresholds, etc.) lives inside the JSONB blob, so feature additions in
@@ -23,15 +23,18 @@ create index if not exists sessions_updated_at_idx on sessions (updated_at desc)
 -- ever go public, swap these for organizer-owned policies tied to auth.uid().
 alter table sessions enable row level security;
 
-drop policy if exists "open read"   on sessions;
-drop policy if exists "open insert" on sessions;
-drop policy if exists "open update" on sessions;
-drop policy if exists "open delete" on sessions;
-
-create policy "open read"   on sessions for select using (true);
-create policy "open insert" on sessions for insert with check (true);
-create policy "open update" on sessions for update using (true) with check (true);
-create policy "open delete" on sessions for delete using (true);
+do $$
+begin
+  if not exists (
+    select 1 from pg_policies
+    where schemaname = 'public' and tablename = 'sessions'
+  ) then
+    execute 'create policy "open read" on public.sessions for select using (true)';
+    execute 'create policy "open insert" on public.sessions for insert with check (true)';
+    execute 'create policy "open update" on public.sessions for update using (true) with check (true)';
+    execute 'create policy "open delete" on public.sessions for delete using (true)';
+  end if;
+end $$;
 
 -- Enable realtime so the player view and other organizer devices get pushed updates instantly.
 do $$

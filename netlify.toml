@@ -1,0 +1,12 @@
+[build]
+command = "sh scripts/build-netlify.sh"
+publish = "dist"
+
+[context.production]
+command = "sh scripts/deploy-netlify.sh"
+
+[context.deploy-preview]
+command = "sh scripts/build-netlify.sh"
+
+[context.branch-deploy]
+command = "sh scripts/build-netlify.sh"
