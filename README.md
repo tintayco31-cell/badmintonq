@@ -72,7 +72,7 @@ the "Supabase setup needed" screen, the credentials are still placeholders.
 2. In Netlify **Site configuration → Environment variables**, add these variables to the **Production** deploy context only:
    - `SUPABASE_ACCESS_TOKEN` — a Supabase personal access token.
    - `SUPABASE_DB_PASSWORD` — the database password for the project.
-   - `SUPABASE_PROJECT_REF` — the project reference (the subdomain in the Supabase URL).
+   - `SUPABASE_PROJECT_REF` — optional; defaults to the project in `SUPABASE_URL` in `index.html`. Set it only to override that.
 3. Deploy the production branch. The production build validates the variables, runs `supabase db push` for pending migrations, then publishes the site. Branch and deploy previews publish the site without connecting to or modifying Supabase.
 
 Keep the access token and database password out of Git and do not expose them to deploy previews; treat both as highly privileged secrets. The first production deploy previews pending migration changes in the build log, then applies them before publishing the site. Migrations should be backward-compatible with the currently deployed front end. The browser still uses the public anon key in `index.html`; never use a service-role key there.
