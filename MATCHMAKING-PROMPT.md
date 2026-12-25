@@ -93,21 +93,21 @@ total zero, use the defaults.
 
 ### 3. Eligible players
 
-Exclude anyone who is checked out, on a court, or already in a queued game. Check the
-actual `courts` and `queue` arrays as well as `status`.
+Exclude checked-out players. Keep players who are idle, playing, or queued eligible so
+the recommendation can include active players when needed. Determine status from both
+the player's `status` and the actual `courts` and `queue` arrays; being on a court takes
+precedence over queue membership.
 
-Exceptions for the existing edit modes:
-
-- `target.mode === 'edit'`: players in the queued game being edited stay eligible,
-  unless they are also on a court.
-- `target.mode === 'editCourt'`: players on the court being edited stay eligible.
+Prioritize statuses in this order: idle, playing, queued. For `target.mode === 'editCourt'`,
+exclude players who are on a different court so a recommendation cannot put them in two
+games at once; players on the court being edited remain eligible.
 
 ### 4. Scores (each 0–100)
 
-**Waiting time.** Minutes since `lastGameEndedAt`. If the player has not played, count
-from `checkInAt`, then `joinedAt`, otherwise 0. For a queued player being edited, stop
-the clock at `queuedAt`, as `waitMinutes()` does. For a player on the court being
-edited, use 0. Never go below 0.
+**Waiting time.** Playing players have 0 wait. For queued players, stop the clock at
+`queuedAt`; for idle players, use the current time. Count from `lastGameEndedAt`, or if
+the player has not played, from `checkInAt`, then `joinedAt`, otherwise 0. For a player
+on the court being edited, use 0. Never go below 0.
 Score = `wait / longest wait among eligible players × 100`, or 100 if every wait is 0.
 
 **Games played.** Score = `(most − player's games) / (most − fewest) × 100` among
@@ -130,9 +130,9 @@ Take the weights from the config and keep the result between 0 and 100.
 `recommendMatches({ players, courts, queue, levels, target, now, config })` returns a
 ranked array of `{ playerIds, teams, score, breakdown, compatible }`.
 
-1. **Rank players.** Players with zero games come first. Then sort by the average of
-   their waiting and games scores (using the configured weights), longest wait, earliest
-   check-in, and id.
+1. **Rank players.** Status priority comes first: idle, playing, then queued. Within each
+   status, players with zero games come first, then sort by the average of their waiting
+   and games scores (using the configured weights), longest wait, earliest check-in, and id.
 2. **Guarantee the first player a place.** Every group must include the top-ranked
    player. The current code does this too, and it keeps skill balance from overriding
    fair rotation.
@@ -141,9 +141,10 @@ ranked array of `{ playerIds, teams, score, breakdown, compatible }`.
 4. **Prefer compatible groups.** If there are none, generate groups from the full ranked
    pool, mark them `compatible: false`, and let the skill score penalise them. This stops
    a player with an unusual level from waiting forever.
-5. **Sort groups** by score rounded to a whole number, then fewest previous partnerships
-   (sum of `partnered` counts across all six pairs), then exact score, then sorted ids.
-   Results must be the same every time for the same input.
+5. **Sort groups** by fewest queued players, then fewest playing players, then score
+   rounded to a whole number, fewest previous partnerships (sum of `partnered` counts
+   across all six pairs), exact score, and sorted ids. Results must be the same every
+   time for the same input.
 6. Return at most `maxResults`, with no duplicate groups. Alternatives may share players
    because the organizer only uses one.
 7. With fewer than four eligible players, return `[]` without throwing.

@@ -105,7 +105,7 @@ query to delete ended sessions sooner (e.g. 7 days after they ended).
 
 ### Court & queue management
 - **Live courts** with timers, top-down SVG view with team A/B layout.
-- **Build a game** from the picker — pick 4 players → assign teams (drag/tap to swap), or use **Smart Recommendation**: a deterministic fairness-first ranking with configurable wait/game/skill/team-balance weights, compatible-level preference, and bounded candidate search.
+- **Build a game** from the picker — pick 4 players → assign teams (drag/tap to swap), or use **Smart Recommendation**: a deterministic fairness-first ranking with configurable wait/game/skill/team-balance weights, compatible-level preference, and bounded candidate search. Idle players rank before playing players, who rank before queued players; checked-out players are excluded.
 - **Pick Players → auto-route to queue.** If you pick a player who's still on another court, the picker switches its confirm button from "Start Game" to "Add to Queue" and queues the lineup (with teams pre-assigned) so it starts automatically when those players free up.
 - **Swap players mid-game** — every active court has a Swap button that opens the picker pre-populated with the current 4. New players are pulled out of queues they were in; removed players start their wait clock without crediting a game played.
 - **Editable queue** — pencil icon on each queue game; drag/tap to swap partners across teams; smart skip-ahead when an earlier queue game's players are still on court.

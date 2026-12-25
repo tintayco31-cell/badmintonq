@@ -264,7 +264,7 @@ test('all scores remain bounded and identical players receive perfect scores', (
   }
 });
 
-test('playing, queued, and checked-out players are excluded with the requested edit exceptions', () => {
+test('playing and queued players remain eligible while checked-out players are excluded', () => {
   const players = [
     makePlayer('idle'),
     makePlayer('court-array'),
@@ -287,16 +287,54 @@ test('playing, queued, and checked-out players are excluded with the requested e
     { id: 'game-being-edited', players: ['edit-queue', 'edit-queue-court'] },
   ];
   const ids = eligible => eligible.map(player => player.id);
+  const expected = [
+    'idle',
+    'court-array',
+    'status-playing',
+    'queue-array',
+    'status-queued',
+    'edit-queue',
+    'edit-queue-court',
+    'edit-court',
+    'other-court',
+  ];
 
-  assert.deepEqual(ids(getEligiblePlayers({ players, courts, queue })), ['idle']);
+  assert.deepEqual(ids(getEligiblePlayers({ players, courts, queue })), expected);
   assert.deepEqual(
     ids(getEligiblePlayers({ players, courts, queue, target: { mode: 'edit', gameId: 'game-being-edited' } })),
-    ['idle', 'edit-queue']
+    expected
   );
   assert.deepEqual(
     ids(getEligiblePlayers({ players, courts, queue, target: { mode: 'editCourt', courtIdx: 0 } })),
-    ['idle', 'edit-court']
+    expected.filter(id => id !== 'other-court')
   );
+});
+
+test('recommendations prioritize idle, then playing, then queued players', () => {
+  const players = [
+    makePlayer('idle-a'),
+    makePlayer('idle-b'),
+    makePlayer('idle-c'),
+    makePlayer('playing', 'l1', { status: 'playing' }),
+    makePlayer('queued', 'l1', { status: 'queued', queuedAt: now - 30_000 }),
+  ];
+  const [match] = recommendMatches(inputFor(players, {
+    courts: [{ players: ['playing'] }],
+    queue: [{ id: 'queued-game', players: ['queued'] }],
+  }));
+
+  assert.ok(match.playerIds.includes('playing'));
+  assert.ok(!match.playerIds.includes('queued'));
+
+  const [queuedMatch] = recommendMatches(inputFor([
+    makePlayer('idle-a'),
+    makePlayer('idle-b'),
+    makePlayer('idle-c'),
+    makePlayer('queued', 'l1', { status: 'queued', queuedAt: now - 30_000 }),
+  ], {
+    queue: [{ id: 'queued-game', players: ['queued'] }],
+  }));
+  assert.ok(queuedMatch.playerIds.includes('queued'));
 });
 
 test('zero to three eligible players return no matches', () => {

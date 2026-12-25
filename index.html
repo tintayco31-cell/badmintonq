@@ -1610,8 +1610,16 @@
 
           const newCourts = [...s.courts];
           newCourts[courtIdx] = { players: playerIds, startedAt: Date.now(), teams };
+          const newQueue = s.queue
+            .map(game => {
+              const remainingPlayers = game.players.filter(pid => !playerIds.includes(pid));
+              return remainingPlayers.length === game.players.length
+                ? game
+                : { ...game, players: remainingPlayers, teams: null };
+            })
+            .filter(game => game.players.length > 0);
           const newPlayers = s.players.map(p => playerIds.includes(p.id) ? { ...p, status: 'playing', queuedAt: null } : p);
-          return { ...s, courts: newCourts, players: newPlayers };
+          return { ...s, courts: newCourts, queue: newQueue, players: newPlayers };
         });
         setPickerTarget(null);
       };
@@ -2438,39 +2446,31 @@
       });
     }
 
+    const getMatchmakingPlayerStatus = (player, courts, queue) => {
+      const isOnCourt = (Array.isArray(courts) ? courts : []).some(court =>
+        court?.players?.includes(player.id)
+      );
+      if (player.status === 'playing' || isOnCourt) return 'playing';
+
+      const isQueued = (Array.isArray(queue) ? queue : []).some(game =>
+        game?.players?.includes(player.id)
+      );
+      return player.status === 'queued' || isQueued ? 'queued' : 'idle';
+    };
+
     export function getEligiblePlayers({ players = [], courts = [], queue = [], target = null } = {}) {
-      const editingGameId = target?.mode === 'edit' ? target.gameId : null;
-      const editingGame = editingGameId == null
-        ? null
-        : queue.find(game => game.id === editingGameId);
-      const editingGamePlayers = new Set(editingGame?.players || []);
       const eligible = [];
       const seenIds = new Set();
+      const courtList = Array.isArray(courts) ? courts : [];
 
       for (const player of Array.isArray(players) ? players : []) {
         if (!player || player.id == null || seenIds.has(player.id)) continue;
         const playerId = player.id;
         if (player.checkedOutAt != null || player.status === 'checked_out') continue;
 
-        const courtIndexes = [];
-        (Array.isArray(courts) ? courts : []).forEach((court, index) => {
-          if (court?.players?.includes(playerId)) courtIndexes.push(index);
-        });
-        const isOnEditedCourt = target?.mode === 'editCourt'
-          && courtIndexes.includes(target.courtIdx);
-        if (courtIndexes.some(index => !isOnEditedCourt || index !== target.courtIdx)) continue;
-        if (courtIndexes.length > 0 && !isOnEditedCourt) continue;
-        if (player.status === 'playing' && !isOnEditedCourt) continue;
-
-        const memberships = (Array.isArray(queue) ? queue : []).filter(game =>
-          game?.players?.includes(playerId)
-        );
-        const isInEditedGame = editingGamePlayers.has(playerId);
-        const hasOtherQueueMembership = memberships.some(game =>
-          editingGameId == null || game.id !== editingGameId
-        );
-        if (hasOtherQueueMembership || (memberships.length > 0 && !isInEditedGame)) continue;
-        if (player.status === 'queued' && !isInEditedGame) continue;
+        if (target?.mode === 'editCourt' && courtList.some((court, index) =>
+          index !== target.courtIdx && court?.players?.includes(playerId)
+        )) continue;
 
         seenIds.add(playerId);
         eligible.push(player);
@@ -2517,9 +2517,6 @@
         ? config.maxResults
         : MATCHMAKING_CONFIG.maxResults;
       const currentTime = matchmakingTimestamp(now) ?? 0;
-      const editedGame = target?.mode === 'edit'
-        ? queue.find(game => game.id === target.gameId)
-        : null;
 
       const getLevelValue = player => {
         const configuredLevel = configuredLevels.find(level => level?.id === player.level)
@@ -2527,28 +2524,31 @@
         return toMatchmakingNumber(configuredLevel?.value);
       };
 
-      const getWaitMinutes = player => {
-        const onEditedCourt = target?.mode === 'editCourt'
-          && courts[target.courtIdx]?.players?.includes(player.id);
-        if (onEditedCourt) return 0;
+      const getWaitMinutes = (player, status) => {
+        if (status === 'playing') return 0;
 
         const lastGameEndedAt = matchmakingTimestamp(player.lastGameEndedAt);
         const checkInAt = matchmakingTimestamp(player.checkInAt);
         const joinedAt = matchmakingTimestamp(player.joinedAt);
         const startTime = lastGameEndedAt ?? checkInAt ?? joinedAt ?? currentTime;
-        const queuedAt = editedGame?.players?.includes(player.id)
+        const queuedAt = status === 'queued'
           ? matchmakingTimestamp(player.queuedAt)
           : null;
         return Math.max(0, ((queuedAt ?? currentTime) - startTime) / 60000);
       };
 
-      const rawPlayers = eligiblePlayers.map(player => ({
-        player,
-        id: player.id,
-        gamesPlayed: Math.max(0, toMatchmakingNumber(player.gamesPlayed)),
-        wait: getWaitMinutes(player),
-        levelValue: getLevelValue(player),
-      }));
+      const rawPlayers = eligiblePlayers.map(player => {
+        const status = getMatchmakingPlayerStatus(player, courts, queue);
+        return {
+          player,
+          id: player.id,
+          status,
+          statusPriority: status === 'playing' ? 1 : status === 'queued' ? 2 : 0,
+          gamesPlayed: Math.max(0, toMatchmakingNumber(player.gamesPlayed)),
+          wait: getWaitMinutes(player, status),
+          levelValue: getLevelValue(player),
+        };
+      });
       const longestWait = Math.max(...rawPlayers.map(player => player.wait));
       const fewestGames = Math.min(...rawPlayers.map(player => player.gamesPlayed));
       const mostGames = Math.max(...rawPlayers.map(player => player.gamesPlayed));
@@ -2567,6 +2567,7 @@
           ?? matchmakingTimestamp(player.player.joinedAt)
           ?? Infinity,
       })).sort((a, b) =>
+        a.statusPriority - b.statusPriority ||
         Number(b.gamesPlayed === 0) - Number(a.gamesPlayed === 0) ||
         b.fairnessScore - a.fairnessScore ||
         b.wait - a.wait ||
@@ -2645,6 +2646,8 @@
             breakdown: { wait, games, skill, balance },
             compatible,
           },
+          playingCount: group.filter(player => player.status === 'playing').length,
+          queuedCount: group.filter(player => player.status === 'queued').length,
           previousPartnerships,
           sortedIdKey,
         };
@@ -2686,6 +2689,8 @@
       });
       return [...uniqueGroups.values()]
         .sort((a, b) =>
+          a.queuedCount - b.queuedCount ||
+          a.playingCount - b.playingCount ||
           Math.round(b.result.score) - Math.round(a.result.score) ||
           a.previousPartnerships - b.previousPartnerships ||
           b.result.score - a.result.score ||
