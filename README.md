@@ -70,7 +70,7 @@ the "Supabase setup needed" screen, the credentials are still placeholders.
 
 1. Push this folder to a Git repository and connect it to Netlify with the repository root as the base directory. [`netlify.toml`](netlify.toml) builds only `index.html` and [`_redirects`](_redirects) into `dist/`.
 2. In Netlify **Site configuration → Environment variables**, add these variables to the **Production** deploy context only:
-   - `SUPABASE_ACCESS_TOKEN` — a Supabase personal access token.
+   - `SUPABASE_ACCESS_TOKEN` — a Supabase personal access token (starts with `sbp_`), created by an account that belongs to the project in `index.html`. The anon and `service_role` keys do not work here.
    - `SUPABASE_DB_PASSWORD` — the database password for the project.
    - `SUPABASE_PROJECT_REF` — optional; defaults to the project in `SUPABASE_URL` in `index.html`. Set it only to override that.
 3. Deploy the production branch. The production build validates the variables, runs `supabase db push` for pending migrations, then publishes the site. Branch and deploy previews publish the site without connecting to or modifying Supabase.
