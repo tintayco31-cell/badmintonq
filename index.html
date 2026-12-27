@@ -1770,6 +1770,7 @@
       const [dropTargetGameId, setDropTargetGameId] = useState(null);
       const queueTouchDragRef = useRef(null);
       const queueClickSuppressUntilRef = useRef(0);
+      const [touchDragGesture, setTouchDragGesture] = useState(false);
       const [autoAssignPending, setAutoAssignPending] = useState(false);
       const [autoAssignError, setAutoAssignError] = useState('');
       const autoAssignSyncing = useRef(false);
@@ -1862,6 +1863,7 @@
         document.removeEventListener('touchend', drag.onEnd);
         document.removeEventListener('touchcancel', drag.onCancel);
         queueTouchDragRef.current = null;
+        setTouchDragGesture(false);
 
         if (shouldDrop && drag.active) {
           const touch = event.changedTouches?.[0];
@@ -1882,6 +1884,7 @@
         if (target instanceof Element && target.closest('button, input, select, textarea, a')) return;
 
         const touch = event.touches[0];
+        setTouchDragGesture(true);
         const drag = {
           sourceGameId: gameId,
           targetGameId: gameId,
@@ -1927,6 +1930,34 @@
         document.addEventListener('touchmove', drag.onMove, { passive: false });
         document.addEventListener('touchend', drag.onEnd);
         document.addEventListener('touchcancel', drag.onCancel);
+      };
+
+      const startQueueTouchDragFromGrid = event => {
+        if (event.touches.length !== 1) return;
+        const card = event.target instanceof Element
+          ? event.target.closest('[data-queue-game-id]')
+          : null;
+        if (card) {
+          startQueueTouchDrag(event, card.getAttribute('data-queue-game-id'));
+          return;
+        }
+
+        const touch = event.touches[0];
+        const nearbyCard = [...event.currentTarget.querySelectorAll('[data-queue-game-id]')]
+          .map(candidate => {
+            const rect = candidate.getBoundingClientRect();
+            const dx = Math.max(rect.left - touch.clientX, 0, touch.clientX - rect.right);
+            const dy = Math.max(rect.top - touch.clientY, 0, touch.clientY - rect.bottom);
+            return { candidate, distance: Math.hypot(dx, dy) };
+          })
+          .sort((a, b) => a.distance - b.distance)[0];
+
+        if (nearbyCard?.distance <= 44) {
+          startQueueTouchDrag(
+            event,
+            nearbyCard.candidate.getAttribute('data-queue-game-id')
+          );
+        }
       };
 
       const removeFromQueue = (gameId) => {
@@ -2066,18 +2097,29 @@
               gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
               gap: '10px',
               alignItems: 'start',
-            }}>
+            }} onTouchStart={startQueueTouchDragFromGrid}>
               {session.queue.map((game, i) => (
                 <div
                   key={game.id}
                   data-queue-game-id={game.id}
+                  draggable={!touchDragGesture}
+                  onDragStart={e => {
+                    if (e.target instanceof Element && e.target.closest('.queue-player-pill')) return;
+                    setDraggingGameId(game.id);
+                    setDropTargetGameId(null);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', game.id);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingGameId(null);
+                    setDropTargetGameId(null);
+                  }}
                   onClickCapture={e => {
                     if (queueClickSuppressUntilRef.current <= Date.now()) return;
                     queueClickSuppressUntilRef.current = 0;
                     e.preventDefault();
                     e.stopPropagation();
                   }}
-                  onTouchStart={e => startQueueTouchDrag(e, game.id)}
                   onDragOver={e => {
                     if (!draggingGameId || draggingGameId === game.id) return;
                     e.preventDefault();
@@ -2103,6 +2145,7 @@
                     position={i + 1}
                     playersById={playersById}
                     playingCourtByPid={playingCourtByPid}
+                    disableNativeDrag={touchDragGesture}
                     isQueueDragging={draggingGameId === game.id}
                     onQueueDragStart={(e) => {
                       setDraggingGameId(game.id);
@@ -2305,7 +2348,7 @@
     }
 
     // Queue card with drag-to-swap (desktop) + tap-two-players-to-swap (mobile).
-    function QueueGameCard({ game, position, playersById, playingCourtByPid = {}, isQueueDragging, onQueueDragStart, onQueueDragEnd, onRemove, onEdit, onSwapPartners }) {
+    function QueueGameCard({ game, position, playersById, playingCourtByPid = {}, disableNativeDrag, isQueueDragging, onQueueDragStart, onQueueDragEnd, onRemove, onEdit, onSwapPartners }) {
       const [dragging, setDragging] = useState(null);
       const [dragOverPid, setDragOverPid] = useState(null);
       const [tapSelected, setTapSelected] = useState(null);
@@ -2340,7 +2383,7 @@
           <div
             key={pid}
             className="queue-player-pill"
-            draggable
+            draggable={!disableNativeDrag}
             onClick={() => handlePillTap(pid, team, idx)}
             onDragStart={(e) => {
               setDragging({ pid, team, idx });
@@ -2411,7 +2454,7 @@
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '8px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
               <div
-                draggable
+                draggable={!disableNativeDrag}
                 onDragStart={onQueueDragStart}
                 onDragEnd={onQueueDragEnd}
                 title="Drag to change queue order"
