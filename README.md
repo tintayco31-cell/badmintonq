@@ -108,7 +108,7 @@ query to delete ended sessions sooner (e.g. 7 days after they ended).
 - **Build a game** from the picker — pick 4 players → assign teams (drag/tap to swap), or use **Smart Recommendation**: a deterministic fairness-first ranking with configurable wait/game/skill/team-balance weights, compatible-level preference, and bounded candidate search. Idle players rank before playing players, who rank before queued players; checked-out players are excluded.
 - **Pick Players → auto-route to queue.** If you pick a player who's still on another court, the picker switches its confirm button from "Start Game" to "Add to Queue" and queues the lineup (with teams pre-assigned) so it starts automatically when those players free up.
 - **Swap players mid-game** — every active court has a Swap button that opens the picker pre-populated with the current 4. New players are pulled out of queues they were in; removed players start their wait clock without crediting a game played.
-- **Editable queue** — pencil icon on each queue game; drag/tap to swap partners across teams; smart skip-ahead when an earlier queue game's players are still on court.
+- **Editable queue** — pencil icon on each queue game; drag cards to reorder (on touch screens, long-press and drag any non-button area of a card); drag/tap player tiles to swap partners across teams; smart skip-ahead when an earlier queue game's players are still on court.
 - **Automatic assignment toggle** — enable it to start complete queued games on open courts as soon as their players are all free; conflicting games stay queued until a court opens. Disable it to return to manual starts.
 
 ### Players & history
