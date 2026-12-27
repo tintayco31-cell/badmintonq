@@ -1768,9 +1768,21 @@
       const [pickerTarget, setPickerTarget] = useState(null);
       const [draggingGameId, setDraggingGameId] = useState(null);
       const [dropTargetGameId, setDropTargetGameId] = useState(null);
+      const queueTouchDragRef = useRef(null);
+      const queueClickSuppressUntilRef = useRef(0);
       const [autoAssignPending, setAutoAssignPending] = useState(false);
       const [autoAssignError, setAutoAssignError] = useState('');
       const autoAssignSyncing = useRef(false);
+
+      useEffect(() => () => {
+        const drag = queueTouchDragRef.current;
+        if (!drag) return;
+        clearTimeout(drag.timer);
+        document.removeEventListener('touchmove', drag.onMove);
+        document.removeEventListener('touchend', drag.onEnd);
+        document.removeEventListener('touchcancel', drag.onCancel);
+        queueTouchDragRef.current = null;
+      }, []);
 
       const playersById = useMemo(() => {
         const m = {};
@@ -1818,14 +1830,10 @@
         }
       };
 
-      const handleQueueDrop = (targetGameId) => {
-        if (!draggingGameId || draggingGameId === targetGameId) {
-          setDraggingGameId(null);
-          setDropTargetGameId(null);
-          return;
-        }
+      const reorderQueue = (sourceGameId, targetGameId) => {
+        if (!sourceGameId || !targetGameId || sourceGameId === targetGameId) return;
         updateSession(s => {
-          const fromIdx = s.queue.findIndex(game => game.id === draggingGameId);
+          const fromIdx = s.queue.findIndex(game => game.id === sourceGameId);
           const toIdx = s.queue.findIndex(game => game.id === targetGameId);
           if (fromIdx < 0 || toIdx < 0) return s;
           const queue = [...s.queue];
@@ -1833,8 +1841,92 @@
           queue.splice(toIdx, 0, game);
           return { ...s, queue };
         });
+      };
+
+      const handleQueueDrop = (targetGameId) => {
+        if (!draggingGameId || draggingGameId === targetGameId) {
+          setDraggingGameId(null);
+          setDropTargetGameId(null);
+          return;
+        }
+        reorderQueue(draggingGameId, targetGameId);
         setDraggingGameId(null);
         setDropTargetGameId(null);
+      };
+
+      const finishQueueTouchDrag = (event, shouldDrop) => {
+        const drag = queueTouchDragRef.current;
+        if (!drag) return;
+        clearTimeout(drag.timer);
+        document.removeEventListener('touchmove', drag.onMove);
+        document.removeEventListener('touchend', drag.onEnd);
+        document.removeEventListener('touchcancel', drag.onCancel);
+        queueTouchDragRef.current = null;
+
+        if (shouldDrop && drag.active) {
+          const touch = event.changedTouches?.[0];
+          const target = touch
+            ? document.elementFromPoint(touch.clientX, touch.clientY)?.closest('[data-queue-game-id]')
+            : null;
+          const targetGameId = target?.getAttribute('data-queue-game-id') || drag.targetGameId;
+          reorderQueue(drag.sourceGameId, targetGameId);
+          if (drag.moved) queueClickSuppressUntilRef.current = Date.now() + 500;
+        }
+        setDraggingGameId(null);
+        setDropTargetGameId(null);
+      };
+
+      const startQueueTouchDrag = (event, gameId) => {
+        if (event.touches.length !== 1 || queueTouchDragRef.current) return;
+        const target = event.target;
+        if (target instanceof Element && target.closest('button, input, select, textarea, a')) return;
+
+        const touch = event.touches[0];
+        const drag = {
+          sourceGameId: gameId,
+          targetGameId: gameId,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          active: false,
+          moved: false,
+          timer: null,
+          onMove: null,
+          onEnd: null,
+          onCancel: null,
+        };
+        drag.timer = setTimeout(() => {
+          if (queueTouchDragRef.current !== drag) return;
+          drag.active = true;
+          setDraggingGameId(gameId);
+        }, 250);
+        drag.onMove = moveEvent => {
+          const current = queueTouchDragRef.current;
+          if (current !== drag) return;
+          const point = moveEvent.touches[0];
+          if (!point) return;
+          if (!drag.active) {
+            if (Math.hypot(point.clientX - drag.startX, point.clientY - drag.startY) > 10) {
+              finishQueueTouchDrag(moveEvent, false);
+            }
+            return;
+          }
+          drag.moved = drag.moved
+            || Math.hypot(point.clientX - drag.startX, point.clientY - drag.startY) > 10;
+          moveEvent.preventDefault();
+          const dropTarget = document.elementFromPoint(point.clientX, point.clientY)
+            ?.closest('[data-queue-game-id]');
+          const targetGameId = dropTarget?.getAttribute('data-queue-game-id');
+          if (targetGameId && targetGameId !== drag.targetGameId) {
+            drag.targetGameId = targetGameId;
+            setDropTargetGameId(targetGameId);
+          }
+        };
+        drag.onEnd = endEvent => finishQueueTouchDrag(endEvent, true);
+        drag.onCancel = cancelEvent => finishQueueTouchDrag(cancelEvent, false);
+        queueTouchDragRef.current = drag;
+        document.addEventListener('touchmove', drag.onMove, { passive: false });
+        document.addEventListener('touchend', drag.onEnd);
+        document.addEventListener('touchcancel', drag.onCancel);
       };
 
       const removeFromQueue = (gameId) => {
@@ -1978,6 +2070,14 @@
               {session.queue.map((game, i) => (
                 <div
                   key={game.id}
+                  data-queue-game-id={game.id}
+                  onClickCapture={e => {
+                    if (queueClickSuppressUntilRef.current <= Date.now()) return;
+                    queueClickSuppressUntilRef.current = 0;
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onTouchStart={e => startQueueTouchDrag(e, game.id)}
                   onDragOver={e => {
                     if (!draggingGameId || draggingGameId === game.id) return;
                     e.preventDefault();
@@ -2239,6 +2339,7 @@
         return (
           <div
             key={pid}
+            className="queue-player-pill"
             draggable
             onClick={() => handlePillTap(pid, team, idx)}
             onDragStart={(e) => {
